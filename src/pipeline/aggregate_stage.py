@@ -2479,6 +2479,8 @@ class AggregateStage(PipelineStage):
             weekly_stats = (position_stats or {}).get('weekly_stats', {})
             # (team_id, join_key) -> {"name", "team_name", "position", "ratios": [...]}
             samples: Dict[Any, Dict[str, Any]] = {}
+            latest_names = self._latest_team_names(
+                w.get('matchups', []) for w in sorted(all_weeks_data, key=lambda w: w.get('week', 0)))
             for week_data in all_weeks_data:
                 week_num = week_data.get('week', 0)
                 week_medians = (weekly_stats.get(week_num, {}) or {}).get('medians', {})
@@ -2511,7 +2513,7 @@ class AggregateStage(PipelineStage):
                         ratio = (actual - float(med)) / float(med)
                         s = samples.get(key)
                         if s is None:
-                            s = {"name": pname, "team_name": team_name,
+                            s = {"name": pname, "team_name": latest_names.get(team_id, team_name),
                                  "position": pos_group, "ratios": []}
                             samples[key] = s
                         s["ratios"].append(ratio)

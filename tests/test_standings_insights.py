@@ -168,6 +168,16 @@ class TestPositionalOutliersGolden:
         assert "Ace" not in names
         assert "Dud" in names
 
+    def test_rename_reports_latest_team_name(self):
+        weeks = [
+            _week(1, [_matchup("Old A", 1, "B", 2, [_starter("Ace", 100, "Old A", "QB", 30.0)])]),
+            _week(3, [_matchup("New A", 1, "B", 2, [_starter("Ace", 100, "New A", "QB", 40.0)])]),
+        ]
+        out = self.stage._calculate_positional_outliers(weeks, self.position_stats, n=5, min_starts=2)
+        (ace,) = [r for r in out["over_performers"] if r["name"] == "Ace"]
+        assert ace["team_name"] == "New A"
+        assert ace["starts"] == 2
+
 
 class TestStandingsInsightsDraftJoin:
     def setup_method(self):
