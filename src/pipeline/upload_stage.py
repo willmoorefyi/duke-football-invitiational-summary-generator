@@ -13,6 +13,19 @@ from typing import Dict, Any, Optional, Tuple
 from .base import PipelineStage
 from .week_guard import ensure_week_played
 
+# Top-level enhanced-JSON fields left out of the stored weekly_report item.
+# DynamoDB caps an item at 400 KB and the enhanced JSON grows every week
+# (season_context accumulates per-week data), so anything already persisted
+# elsewhere is excluded:
+#   league_history (~82 KB) - stored once under PK HISTORY#{league_id}; the
+#   aggregate and deploy stages fetch it from there, never from weekly items.
+UNSTORED_FIELDS = ('league_history',)
+
+
+def strip_unstored_fields(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a shallow copy of ``data`` without the fields in UNSTORED_FIELDS."""
+    return {k: v for k, v in data.items() if k not in UNSTORED_FIELDS}
+
 
 class UploadStage(PipelineStage):
     """
@@ -100,8 +113,9 @@ class UploadStage(PipelineStage):
                 dynamodb = boto3.resource('dynamodb', region_name=region)
             table = dynamodb.Table(table_name)
 
-            # Convert floats to Decimal for DynamoDB compatibility
-            data_converted = convert_floats_to_decimal(data)
+            # Convert floats to Decimal for DynamoDB compatibility. Fields that are
+            # stored elsewhere are dropped so the item stays under the 400 KB limit.
+            data_converted = convert_floats_to_decimal(strip_unstored_fields(data))
 
             # Create partition key using CloudFormation schema: season_week
             season_week = f"{year}-{week:02d}"

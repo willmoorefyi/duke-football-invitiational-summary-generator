@@ -292,7 +292,7 @@ locally for you to copy-paste into your email client (no email is sent).
 
 **Record Types Created:**
 1. **Main Weekly Report** (`data_type_id: "weekly_report"`)
-   - Complete enhanced JSON data from aggregate stage
+   - Enhanced JSON data from aggregate stage, minus `league_history` (see Item Size Limit below)
    - Computed team standings, full season context, matchups, and awards
    - Example: `season_week="2025-01"` + `data_type_id="weekly_report"`
 
@@ -305,6 +305,11 @@ locally for you to copy-paste into your email client (no email is sent).
 - Float values converted to Decimal for DynamoDB compatibility
 - Nested JSON structures preserved with proper typing
 - Metadata includes upload timestamps and schema versioning
+
+**Item Size Limit (400 KB):**
+DynamoDB caps a single item at 400 KB, and the whole enhanced JSON goes into one `weekly_report` item. `season_context` grows by roughly 10 KB each week, so week 12 of 2026 (~420 KB) was the first to fail with `ValidationException: Item size has exceeded the maximum allowed size`. To stay under the limit, the upload stage drops `league_history` (~82 KB) from the stored item (`UNSTORED_FIELDS` in `src/pipeline/upload_stage.py`). That data is already stored once under `HISTORY#{league_id}`, and the aggregate and deploy stages read it from there. Week 12 is now ~337 KB, which gives roughly six more weeks of growth. The local enhanced JSON file still contains `league_history`.
+
+*Future enhancement:* gzip the `data` attribute and store it as a DynamoDB Binary value (5–10x smaller). Every reader of stored weekly items would then need to handle both compressed and legacy uncompressed items: `_fetch_historical_data()` in the aggregate stage, the annual recap DynamoDB source, and `scripts/backfill_restyle.py`. This removes the size ceiling for long seasons and playoffs.
 
 **Upload Process:**
 ```bash

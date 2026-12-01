@@ -196,6 +196,35 @@ class TestUploadStage:
             Path(temp_file).unlink()
 
     @patch('boto3.resource')
+    def test_league_history_not_stored(self, mock_boto3_resource):
+        """league_history is persisted under HISTORY#; it must not bloat the weekly item."""
+        mock_table = Mock()
+        mock_boto3_resource.return_value.Table.return_value = mock_table
+        mock_table.put_item.return_value = {'ResponseMetadata': {'HTTPStatusCode': 200}}
+
+        enhanced = {
+            "current_week": self.sample_data,
+            "season_context": {"team_standings": []},
+            "league_history": {"seasons": [{"year": 2024}]},
+            "metadata": {"season": 2025},
+        }
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
+            json.dump(enhanced, f)
+            temp_file = f.name
+
+        try:
+            self.upload_stage.execute(input_file=temp_file)
+
+            stored = mock_table.put_item.call_args_list[0][1]['Item']['data']
+            assert 'league_history' not in stored
+            assert set(stored) == {"current_week", "season_context", "metadata"}
+            # The source file is left untouched for later stages.
+            with open(temp_file) as f:
+                assert 'league_history' in json.load(f)
+        finally:
+            Path(temp_file).unlink()
+
+    @patch('boto3.resource')
     def test_dynamodb_error_handling(self, mock_boto3_resource):
         """Test handling of DynamoDB errors."""
         mock_table = Mock()
