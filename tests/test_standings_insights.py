@@ -60,6 +60,17 @@ class TestPlayerSeasonRollup:
         assert entries["A"]["starts"] == 1 and entries["B"]["starts"] == 1
 
 
+    def test_rename_reports_latest_team_name(self):
+        all_weeks = [
+            _week(1, [_matchup("Old A", 1, "B", 2, [_starter("Ace", 100, "Old A", "QB", 30.0)])]),
+            _week(2, [_matchup("New A", 1, "B", 2, [_starter("Ace", 100, "New A", "QB", 10.0)])]),
+        ]
+        rollup = self.stage._calculate_player_season_rollup(all_weeks)
+        (ace,) = [e for e in rollup["players"] if e["player_id"] == 100]
+        assert ace["team_name"] == "New A"
+        assert ace["points"] == 40.0 and ace["starts"] == 2
+
+
 class TestTeamWeekByWeek:
     def setup_method(self):
         self.stage = AggregateStage(league_id=380491)
@@ -77,6 +88,32 @@ class TestTeamWeekByWeek:
                                "team_score": 100.0, "opponent_score": 90.0}
         assert wbw["B"][0]["result"] == "L"
         assert wbw["A"][1]["result"] == "T" and wbw["B"][1]["result"] == "T"
+
+    def test_mid_season_rename_stays_one_team(self):
+        """A renamed team is one entry under its latest name (opponents too)."""
+        matchup_history = {"weekly_results": {
+            1: [{"home_team": {"name": "Old A", "id": "1"}, "away_team": {"name": "B", "id": "2"},
+                 "home_score": 100.0, "away_score": 90.0, "winner_id": "1"}],
+            2: [{"home_team": {"name": "New A", "id": "1"}, "away_team": {"name": "B", "id": "2"},
+                 "home_score": 70.0, "away_score": 90.0, "winner_id": "2"}],
+        }}
+        wbw = self.stage._calculate_team_week_by_week(matchup_history)
+        assert set(wbw) == {"New A", "B"}
+        assert [r["result"] for r in wbw["New A"]] == ["W", "L"]
+        assert [r["opponent_name"] for r in wbw["B"]] == ["New A", "New A"]
+
+
+class TestMultiWeekTeamPerformance:
+    def test_mid_season_rename_averages_as_one_team(self):
+        stage = AggregateStage(league_id=380491)
+        weeks = [
+            {"week": 1, "matchups": [{"home_team": {"name": "Old A", "id": 1}, "home_score": 100.0,
+                                      "away_team": {"name": "B", "id": 2}, "away_score": 90.0}]},
+            {"week": 2, "matchups": [{"home_team": {"name": "New A", "id": 1}, "home_score": 80.0,
+                                      "away_team": {"name": "B", "id": 2}, "away_score": 90.0}]},
+        ]
+        avgs = stage._calculate_multi_week_team_performance(weeks)["average_scores"]
+        assert avgs == {"New A": 90.0, "B": 90.0}
 
 
 class TestPositionalOutliersGolden:
