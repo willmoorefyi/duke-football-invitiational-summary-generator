@@ -308,18 +308,38 @@ class TemplatedFantasyHTMLGenerator:
 
         Returns a dict consumed by survivor.html.
         """
-        # Per-week {team_name: score}
-        scores_by_week: Dict[int, Dict[str, float]] = {}
+        weeks_in = []
         for wk, matchups in (weekly_results or {}).items():
             try:
-                w = int(wk)
+                weeks_in.append((int(wk), matchups or []))
             except (TypeError, ValueError):
                 continue
-            wk_scores: Dict[str, float] = {}
-            for m in matchups or []:
+        weeks_in.sort(key=lambda x: x[0])
+
+        # Teams can be renamed mid-season. Identify them by team id and display each
+        # under its most recent name; otherwise a rename shows up as an extra,
+        # never-eliminated team that shifts the final by a week.
+        latest_name_by_id: Dict[str, str] = {}
+        for _, matchups in weeks_in:  # ascending, so later weeks overwrite
+            for m in matchups:
                 for side in ('home', 'away'):
                     team = m.get(f'{side}_team') or {}
-                    name = team.get('name')
+                    if team.get('id') is not None and team.get('name'):
+                        latest_name_by_id[str(team['id'])] = team['name']
+
+        def canonical_name(team: Dict[str, Any]) -> Optional[str]:
+            tid = team.get('id')
+            if tid is not None and str(tid) in latest_name_by_id:
+                return latest_name_by_id[str(tid)]
+            return team.get('name')  # legacy data without ids: fall back to name
+
+        # Per-week {canonical team name: score}
+        scores_by_week: Dict[int, Dict[str, float]] = {}
+        for w, matchups in weeks_in:
+            wk_scores: Dict[str, float] = {}
+            for m in matchups:
+                for side in ('home', 'away'):
+                    name = canonical_name(m.get(f'{side}_team') or {})
                     if name:
                         wk_scores[name] = float(m.get(f'{side}_score', 0) or 0)
             if wk_scores:

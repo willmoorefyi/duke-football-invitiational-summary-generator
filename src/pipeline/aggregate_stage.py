@@ -1745,12 +1745,38 @@ class AggregateStage(PipelineStage):
             self.logger.warning(f"Failed to calculate running totals: {e}")
             return {"error": str(e)}
 
+    @staticmethod
+    def _latest_team_names(matchup_lists) -> Dict[str, str]:
+        """Map team id -> most recent name, given matchup lists in ascending week order.
+
+        Teams can be renamed mid-season; per-team aggregations keyed by name use this
+        so a rename doesn't split one team into two entries.
+        """
+        latest: Dict[str, str] = {}
+        for matchups in matchup_lists:
+            for m in matchups or []:
+                for side in ('home_team', 'away_team'):
+                    team = m.get(side) or {}
+                    if team.get('id') is not None and team.get('name'):
+                        latest[str(team['id'])] = team['name']
+        return latest
+
+    @staticmethod
+    def _team_display_name(team: Dict[str, Any], latest: Dict[str, str]) -> str:
+        """Latest name for a matchup team dict, falling back to its own name."""
+        tid = team.get('id')
+        if tid is not None and str(tid) in latest:
+            return latest[str(tid)]
+        return team.get('name', '')
+
     def _calculate_multi_week_team_performance(self, all_weeks_data: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Calculate team performance metrics across multiple weeks"""
         try:
             all_scores = []
             team_scores_by_week = {}
             team_total_scores = {}
+            latest_names = self._latest_team_names(
+                w.get('matchups', []) for w in sorted(all_weeks_data, key=lambda w: w.get('week', 0)))
 
             for week_data in all_weeks_data:
                 week_num = week_data.get('week', 0)
@@ -1766,8 +1792,8 @@ class AggregateStage(PipelineStage):
                     all_scores.extend([home_score, away_score])
 
                     # Track by team
-                    home_name = home_team.get('name', '')
-                    away_name = away_team.get('name', '')
+                    home_name = self._team_display_name(home_team, latest_names)
+                    away_name = self._team_display_name(away_team, latest_names)
 
                     if home_name:
                         if home_name not in team_total_scores:
@@ -2251,6 +2277,8 @@ class AggregateStage(PipelineStage):
         """
         try:
             rollup: Dict[Any, Dict[str, Any]] = {}  # (team_id, join_key) -> entry
+            latest_names = self._latest_team_names(
+                w.get('matchups', []) for w in sorted(all_weeks_data, key=lambda w: w.get('week', 0)))
             for week_data in all_weeks_data:
                 for matchup in week_data.get('matchups', []):
                     home_team = matchup.get('home_team', {})
@@ -2279,7 +2307,7 @@ class AggregateStage(PipelineStage):
                                 "player_id": player_id,
                                 "player_name": player_name,
                                 "team_id": team_id,
-                                "team_name": team_name,
+                                "team_name": latest_names.get(team_id, team_name),
                                 "points": 0.0,
                                 "starts": 0,
                             }
@@ -2302,17 +2330,20 @@ class AggregateStage(PipelineStage):
 
         Derived from matchup_history.weekly_results. Each team gets a list ordered by
         week of {week, opponent_name, result (W/L/T), team_score, opponent_score}.
-        Keyed by team name to match the rest of the condensed report.
+        Keyed by each team's latest name (matched by team id, so a mid-season
+        rename stays one entry) to match the rest of the condensed report.
         """
         try:
             weekly_results = (matchup_history or {}).get('weekly_results', {}) or {}
             by_team: Dict[str, List[Dict[str, Any]]] = {}
-            for week_num in sorted(weekly_results.keys(), key=lambda w: int(w)):
+            weeks = sorted(weekly_results.keys(), key=lambda w: int(w))
+            latest_names = self._latest_team_names(weekly_results[w] for w in weeks)
+            for week_num in weeks:
                 for m in weekly_results[week_num]:
                     home = m.get('home_team', {})
                     away = m.get('away_team', {})
-                    home_name = home.get('name', '')
-                    away_name = away.get('name', '')
+                    home_name = self._team_display_name(home, latest_names)
+                    away_name = self._team_display_name(away, latest_names)
                     home_score = float(m.get('home_score', 0) or 0)
                     away_score = float(m.get('away_score', 0) or 0)
                     winner_id = m.get('winner_id')  # normalized string id, or None (tie)
