@@ -21,7 +21,7 @@ team_logos:
     "The Williams Football Team": "WilliamsFootballTeamAll.png"
     "Opportune Play Odunze": "OpportunePlayOdunzeAll.png"
     "Auckland Kiwi McKiwiface": "auckland-kiwi-mckiwiface.png"
-    "Dipperless Fondue": "ToplessFondueAll.png"   # renamed from Topless Fondue (2026 wk 12)
+    "Dipperless Fondue": "DipperlessFondueAll.png"   # successor to Topless Fondue (2026 wk 12)
 
   # Renamed teams: map a former team name to its CURRENT canonical name so
   # historical references (e.g. the hub's champions roll and Title Chase) inherit

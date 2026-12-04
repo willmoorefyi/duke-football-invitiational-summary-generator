@@ -42,7 +42,7 @@ class DraftPageBuilder:
             for t in self.seasons[year].get('teams', []):
                 self.latest_names[int(t['team_id'])] = t['name']
         self.latest_year: int = latest if latest is not None else datetime.now().year
-        self._style_cache: Dict[int, Dict[str, Any]] = {}
+        self._style_cache: Dict[Any, Dict[str, Any]] = {}
 
     # ---- teams ----------------------------------------------------------------
     def _season_team(self, year: int, team_id: int, week: int = 99) -> Dict[str, Any]:
@@ -59,10 +59,22 @@ class DraftPageBuilder:
             team.update({k: v for k, v in predecessor.items() if k in ('name', 'owner')})
         return team
 
-    def _team_style(self, team_id: int) -> Dict[str, Any]:
-        if team_id in self._style_cache:
-            return self._style_cache[team_id]
-        latest = self.latest_names.get(team_id, '')
+    def _style_name(self, team_id: int, season_name: str = '') -> str:
+        """The season's own name if it has its own logo entry (e.g. Topless Fondue vs its
+        successor Dipperless Fondue), else the team's latest name (older names inherit)."""
+        try:
+            from ..utils.config import get_config
+            if season_name and season_name in get_config().team_logos.teams:
+                return season_name
+        except Exception:
+            pass
+        return self.latest_names.get(team_id, season_name)
+
+    def _team_style(self, team_id: int, season_name: str = '') -> Dict[str, Any]:
+        latest = self._style_name(team_id, season_name)
+        key = (team_id, latest)
+        if key in self._style_cache:
+            return self._style_cache[key]
         style = {'logo': '', 'bg_css': '', 'font_color': '#0f172a', 'swatch_css': ''}
         try:
             style.update(self.gen._survivor_team_style(latest, self.team_logos))
@@ -76,13 +88,13 @@ class DraftPageBuilder:
                 if logo:
                     style['logo'] = logo
                     break
-        self._style_cache[team_id] = style
+        self._style_cache[key] = style
         return style
 
     def _team_header(self, year: int, team_id: int, week: int = 99) -> Dict[str, Any]:
         t = self._season_team(year, team_id, week)
         return {'team_id': int(team_id), 'name': t.get('name', ''), 'owner': t.get('owner', ''),
-                **self._team_style(int(team_id))}
+                **self._team_style(int(team_id), t.get('name', ''))}
 
     def _team_ids(self, year: int) -> List[int]:
         return [int(t['team_id']) for t in self.seasons.get(year, {}).get('teams', [])]
