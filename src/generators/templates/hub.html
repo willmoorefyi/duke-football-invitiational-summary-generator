@@ -433,6 +433,17 @@
         </a>
         {% endif %}
 
+        {% if drafts_url %}
+        <a class="nav-card drafts-nav" href="{{ drafts_url }}">
+            <div class="nav-card-icon">📋</div>
+            <div class="nav-card-body">
+                <div class="nav-card-title">Draft Room</div>
+                <div class="nav-card-sub">Auction history, keeper prices &amp; the keeper forecast.</div>
+            </div>
+            <span class="nav-card-cta">Enter →</span>
+        </a>
+        {% endif %}
+
         {% if champions %}
         <h2>All-Time Champions</h2>
         <div class="champions-strip">

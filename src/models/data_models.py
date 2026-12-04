@@ -72,6 +72,19 @@ class DraftPick(BaseModel):
     bid_amount: float = 0.0
     drafting_team_id: int = 0
     drafting_team_name: str = ""
+    overall_pick: Optional[int] = None  # Purchase order (1-based); keepers are entered first
+    is_keeper: bool = False  # Pre-draft keeper (no nomination)
+    nominating_team_id: Optional[int] = None  # None = unknown / not applicable (keepers)
+
+
+class RosterEntry(BaseModel):
+    """A player on a team's roster, with how the team acquired him (keeper eligibility)."""
+    team_id: int
+    player_id: int
+    name: str = ""
+    position: str = ""
+    acquisition_type: str = ""  # ESPN: DRAFT, ADD (free agent / waiver), TRADE
+    total_points: float = 0.0
 
 
 class Team(BaseModel):
@@ -201,4 +214,7 @@ class WeeklyReport(BaseModel):
     injured_starters: List[InjuredStarter]
     awards: WeeklyAwards
     draft_board: List[DraftPick] = Field(default_factory=list)  # Full league draft (auction prices)
+    # Current rosters with acquisition type, for the keeper forecast. The aggregate stage
+    # lifts this out of current_week so it is never stored in the weekly DynamoDB item.
+    keeper_roster: List[RosterEntry] = Field(default_factory=list)
     # Note: In Pydantic V2, datetime automatically serializes to ISO format

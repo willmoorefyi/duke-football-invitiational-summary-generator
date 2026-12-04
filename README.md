@@ -589,6 +589,36 @@ DynamoDB caps a single item at 400 KB, and the whole enhanced JSON goes into one
 }
 ```
 
+#### Draft Room (Auction History + Keepers)
+The Draft Room page (`https://will.moore.fyi/duke-football-invitational/drafts.html`, linked from the hub) has two tabs:
+
+- **Draft Results**: every auction draft since 2018, by team (prices, 🔒 keepers with keeper year) or in **nomination & purchase order** (who nominated each player, who bought him, per-team nomination stats). ESPN records nominations for every season.
+- **Keepers**: the keeper cost of every rostered player going into each season, with ✅ for players actually kept and the price paid. The default season is the **next-season forecast**, which includes a planner: tick up to 3 keepers per team to see the resulting draft budget.
+
+```bash
+# Store draft history (one DynamoDB item per season). Re-run after each draft and
+# after the championship, so the season's final rosters are stored.
+./fantasy-extractor drafts sync                      # 2018 through the current season
+./fantasy-extractor drafts sync --start-year 2026    # refresh one season
+./fantasy-extractor drafts sync --dry-run            # extract + JSON snapshot only
+
+# Render the page without a pipeline run (rosters come from the newest is_latest_week enhanced JSON)
+./fantasy-extractor drafts generate                  # writes output/html/drafts.html
+./fantasy-extractor drafts generate --deploy         # uploads drafts.html, rebuilds the hub, invalidates CloudFront
+```
+
+`pipeline run` rebuilds and uploads the page automatically whenever it rebuilds the hub (best-effort; a failure never fails the deploy). The hub only shows the Draft Room card when the page exists.
+
+**Keeper rules and traded budget** live in `config/keepers.yaml`:
+- A player's cost is the price **actually paid** last season, plus $5 / $10 / $20 / $40 for keeper years 1–4. After that the increment keeps doubling ($80, $160, …).
+- Free-agent pickups cost $10, including a player who was dropped and re-added by the same team. A pickup resets the keeper chain. A traded player keeps his chain.
+- Each draft budget is `200 − max(0, keeper costs − budget received) − budget sent`. To record a trade, add a `budget_trades` entry.
+- An `overrides` entry replaces a computed cost with a commissioner ruling.
+
+Known edge case: a player who was drafted, dropped, re-added and then traded appears to ESPN only as a trade, so he isn't reset to $10 automatically. Fix these cases with an override.
+
+**Storage**: `PK = DRAFT#{league_id}`, `SK = SEASON#{year}` in the shared table. Each item holds the picks (purchase order, price, keeper flag, nominating team), the teams (season name, owner, logo) and the rosters with ESPN acquisition type (DRAFT / ADD / TRADE). Each item is about 80 KB. The weekly pipeline also carries current rosters as a top-level `keeper_roster` field in the enhanced JSON, which is in `UNSTORED_FIELDS` and so never enters the weekly item.
+
 #### Annual Recap Generation
 
 Generate an interactive "Wrapped"-style annual recap website that transforms your season's fantasy football results into an animated narrative experience. **Fetches all data directly from DynamoDB.**

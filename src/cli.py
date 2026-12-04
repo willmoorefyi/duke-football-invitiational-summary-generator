@@ -2130,5 +2130,159 @@ def annual_recap(season: Optional[int], league_id: Optional[int], output: Option
         sys.exit(1)
 
 
+# --------------------------------------------------------------------------------
+# Draft Room (drafts.html): auction history, keeper values, keeper forecast
+# --------------------------------------------------------------------------------
+
+def _draft_modules():
+    try:
+        from .extractors.draft_extractor import DraftExtractor
+        from .uploaders.draft_uploader import DraftUploader
+        from .generators.draft_page_generator import render_drafts_from_enhanced
+    except ImportError:
+        from src.extractors.draft_extractor import DraftExtractor
+        from src.uploaders.draft_uploader import DraftUploader
+        from src.generators.draft_page_generator import render_drafts_from_enhanced
+    return DraftExtractor, DraftUploader, render_drafts_from_enhanced
+
+
+def _get_draft_uploader(config):
+    """DraftUploader on the pipeline's AWS profile/region/table."""
+    import boto3
+    _, DraftUploader, _ = _draft_modules()
+    profile = getattr(config.pipeline.aws, 'profile', None)
+    region = config.pipeline.aws.region
+    session = (boto3.Session(profile_name=profile, region_name=region)
+               if profile else boto3.Session(region_name=region))
+    return DraftUploader(dynamodb_resource=session.resource('dynamodb'),
+                         table_name=config.pipeline.aws.dynamodb_table)
+
+
+def _latest_enhanced_json(directory: str = 'output/enhanced'):
+    """Newest enhanced JSON (by mtime) flagged is_latest_week, else None."""
+    files = sorted(Path(directory).glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)
+    for f in files:
+        try:
+            data = json.loads(f.read_text())
+        except Exception:
+            continue
+        if data.get('metadata', {}).get('is_latest_week'):
+            return f, data
+    return None, None
+
+
+@cli.group(cls=OrderedGroup, context_settings={'help_option_names': ['-h', '--help']})
+def drafts():
+    """
+    Draft Room: auction draft history, keeper values and the keeper forecast.
+
+    \b
+    Draft seasons are stored in DynamoDB under DRAFT#{league_id} / SEASON#{year}.
+    Keeper rules and traded keeper budget live in config/keepers.yaml.
+    """
+    pass
+
+
+@drafts.command('sync')
+@click.option('--start-year', type=int, default=2018, show_default=True, help='First season to sync')
+@click.option('--end-year', type=int, help='Last season to sync (default: current year)')
+@click.option('--league-id', type=int, help='Override config league ID')
+@click.option('--output-dir', default='output/drafts', show_default=True, help='Directory for the JSON snapshot')
+@click.option('--dry-run', is_flag=True, help='Extract and report, but do not write to DynamoDB')
+def drafts_sync(start_year: int, end_year: Optional[int], league_id: Optional[int],
+                output_dir: str, dry_run: bool):
+    """
+    Pull auction drafts + rosters from ESPN and store one item per season.
+
+    Re-run after each draft, and after the championship so the season's final
+    rosters (used for next season's keeper values) are stored.
+
+    \b
+    fantasy-extractor drafts sync                       # 2018 through this season
+    fantasy-extractor drafts sync --start-year 2026     # refresh one season
+    """
+    config = get_config()
+    league_id = league_id or config.league.league_id
+    end_year = end_year or datetime.now().year
+    DraftExtractor, _, _ = _draft_modules()
+    extractor = DraftExtractor(league_id, config.espn.espn_s2, config.espn.swid)
+    seasons = extractor.extract_range(start_year, end_year)
+    if not seasons:
+        click.echo("✗ No draft seasons extracted", err=True)
+        sys.exit(1)
+    path = DraftExtractor.save_json(seasons, output_dir)
+    click.echo(f"✓ Saved {len(seasons)} season(s) to {path}")
+    uploader = None if dry_run else _get_draft_uploader(config)
+    for season in seasons:
+        nom = 'yes' if season.nomination_data_available else 'no'
+        roster = f"week {season.rosters_as_of_week}" if season.rosters_as_of_week else "final"
+        click.echo(f"  {season.year}: {len(season.picks)} picks "
+                   f"({sum(1 for p in season.picks if p.is_keeper)} keepers), nominations: {nom}, rosters: {roster}")
+        if uploader:
+            uploader.upload_season(season)
+    click.echo("✓ Dry run: nothing written to DynamoDB" if dry_run else "✓ Uploaded to DynamoDB")
+
+
+@drafts.command('generate')
+@click.option('--league-id', type=int, help='Override config league ID')
+@click.option('--enhanced-json', type=click.Path(exists=True),
+              help='Enhanced JSON for current rosters (default: newest is_latest_week file in output/enhanced/)')
+@click.option('--output', 'output_path', default='output/html/drafts.html', show_default=True)
+@click.option('--deploy', is_flag=True, help='Upload drafts.html, rebuild the hub, and invalidate CloudFront')
+@click.option('--dry-run', is_flag=True, help='Report inputs without rendering or uploading')
+def drafts_generate(league_id: Optional[int], enhanced_json: Optional[str], output_path: str,
+                    deploy: bool, dry_run: bool):
+    """
+    Render the Draft Room page from stored draft seasons (no pipeline run needed).
+
+    \b
+    fantasy-extractor drafts generate             # local file only
+    fantasy-extractor drafts generate --deploy    # upload + refresh hub link
+    """
+    config = get_config()
+    league_id = league_id or config.league.league_id
+    if enhanced_json:
+        enhanced_path, enhanced = Path(enhanced_json), json.loads(Path(enhanced_json).read_text())
+    else:
+        enhanced_path, enhanced = _latest_enhanced_json()
+    click.echo(f"Rosters from: {enhanced_path or 'stored season rosters (no is_latest_week enhanced JSON found)'}")
+    if dry_run:
+        click.echo(f"Would render {output_path}{' and deploy' if deploy else ''}")
+        return
+
+    _, _, render_drafts_from_enhanced = _draft_modules()
+    seasons = _get_draft_uploader(config).fetch_all_seasons(league_id)
+    if not seasons:
+        click.echo("✗ No stored draft seasons; run `drafts sync` first", err=True)
+        sys.exit(1)
+    generator = TemplatedFantasyHTMLGenerator()
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    data = render_drafts_from_enhanced(generator, seasons, enhanced, output_path)
+    click.echo(f"✓ Rendered {output_path} ({len(data['results'])} draft seasons, "
+               f"keepers: {', '.join(str(k['year']) + (' forecast' if k['is_forecast'] else '') for k in data['keepers'][:3])}…)")
+
+    if not deploy:
+        return
+    if not enhanced:
+        click.echo("✗ --deploy needs an is_latest_week enhanced JSON to rebuild the hub", err=True)
+        sys.exit(1)
+    try:
+        from .pipeline.deploy_stage import DeployStage
+    except ImportError:
+        from src.pipeline.deploy_stage import DeployStage
+    stage = DeployStage(league_id=league_id)
+    session = stage._get_boto3_session()
+    s3_client = session.client('s3')
+    bucket = config.pipeline.aws.s3_bucket
+    season = stage._extract_season(enhanced)
+    hub = stage._generate_and_upload_hub(generator, s3_client, bucket, enhanced, season,
+                                         Path(output_path).parent)
+    keys = [k for k in (hub.get('s3_key'), hub.get('survivor_s3_key'), hub.get('drafts_s3_key')) if k]
+    if not hub.get('drafts_s3_key'):
+        click.echo("✗ Draft Room upload failed (see log); hub rebuilt without it", err=True)
+    invalidation = stage._invalidate_cloudfront_cache(keys)
+    click.echo(f"✓ Uploaded {', '.join(keys)}; CloudFront invalidation {invalidation}")
+
+
 if __name__ == '__main__':
     cli()

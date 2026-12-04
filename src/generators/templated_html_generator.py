@@ -259,6 +259,7 @@ class TemplatedFantasyHTMLGenerator:
             seasons=hub_data.get('seasons', []),
             title_chase=hub_data.get('title_chase', []),
             survivor_url=hub_data.get('survivor_url'),
+            drafts_url=hub_data.get('drafts_url'),
         )
 
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -474,6 +475,7 @@ class TemplatedFantasyHTMLGenerator:
         available_recap_years: Optional[Any] = None,
         team_logos: Optional[Dict[str, str]] = None,
         current_teams: Optional[list] = None,
+        drafts_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Assemble the hub_data contract for generate_hub_page from a current season
@@ -641,6 +643,7 @@ class TemplatedFantasyHTMLGenerator:
             'seasons': seasons,
             'title_chase': title_chase,
             'survivor_url': f"{base_path}/survivor.html",
+            'drafts_url': drafts_url,
         }
 
     def _prepare_overview_template_variables(self, data: Dict[str, Any], base_url: str) -> Dict[str, Any]:

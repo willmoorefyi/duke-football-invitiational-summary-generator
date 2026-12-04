@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ d.league_name }} — Draft Room</title>
+    <style>
+        {% include 'styles.css' %}
+
+        /* ===== Draft Room ===== */
+        .dr-hero {
+            text-align: center;
+            padding: var(--space-6) var(--space-4) var(--space-5);
+            background: linear-gradient(135deg, var(--ink) 0%, var(--accent-strong) 100%);
+            color: #fff; border-radius: var(--radius-lg); margin-bottom: var(--space-5);
+            position: relative;
+        }
+        .dr-hero .dr-logo { height: 72px; width: auto; margin-bottom: var(--space-2); }
+        .dr-hero h1 { color: #fff; border: none; margin: 0; font-size: var(--text-3xl); font-weight: 900; letter-spacing: -0.02em; }
+        .dr-hero .dr-tagline { color: rgba(255,255,255,0.85); margin-top: var(--space-2); }
+        .dr-back { position: absolute; top: var(--space-4); left: var(--space-4); color: rgba(255,255,255,0.85); text-decoration: none; font-weight: 600; font-size: var(--text-sm); }
+        .dr-back:hover { color: #fff; }
+
+        .dr-tabs { display: flex; gap: var(--space-2); border-bottom: 2px solid var(--border); margin-bottom: var(--space-4); }
+        .dr-tab {
+            appearance: none; background: none; border: none; cursor: pointer;
+            padding: var(--space-3) var(--space-4); font: inherit; font-weight: 800; font-size: var(--text-lg);
+            color: var(--ink-muted); border-bottom: 3px solid transparent; margin-bottom: -2px;
+        }
+        .dr-tab[aria-selected="true"] { color: var(--accent-strong); border-bottom-color: var(--accent); }
+
+        .dr-controls { display: flex; flex-wrap: wrap; gap: var(--space-3) var(--space-5); align-items: center; margin-bottom: var(--space-4); }
+        .dr-control-label { font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-muted); margin-right: var(--space-2); }
+        .chips { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+        .chip {
+            appearance: none; cursor: pointer; font: inherit; font-size: var(--text-sm); font-weight: 700;
+            padding: 6px 12px; border-radius: 999px; border: 1px solid var(--border-strong);
+            background: var(--surface); color: var(--ink-secondary);
+        }
+        .chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+        .chip.forecast { border-color: var(--gold); }
+        .chip.forecast[aria-pressed="true"] { background: var(--gold); border-color: var(--gold); color: var(--ink); }
+        .chip:disabled { opacity: 0.45; cursor: not-allowed; }
+
+        .dr-panel[hidden], .dr-year[hidden], .dr-view[hidden] { display: none !important; }
+
+        .summary-strip { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-bottom: var(--space-4); }
+        .stat-pill { background: var(--surface-muted); border-radius: var(--radius); padding: var(--space-2) var(--space-4); font-size: var(--text-sm); color: var(--ink-secondary); }
+        .stat-pill b { color: var(--ink); font-size: var(--text-base); }
+
+        .team-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--space-4); }
+        .team-grid.wide { grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); }
+        .tcard { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm); overflow: hidden; display: flex; flex-direction: column; }
+        .tcard-head { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--border); }
+        .tcard-head .swatch { width: 6px; align-self: stretch; border-radius: 3px; flex: 0 0 auto; }
+        .tcard-head img { width: 36px; height: 36px; object-fit: contain; border-radius: 6px; flex: 0 0 auto; }
+        .tcard-title { font-weight: 800; line-height: 1.2; }
+        .tcard-owner { font-size: var(--text-xs); color: var(--ink-muted); }
+        .tcard-body { padding: 0 var(--space-2); flex: 1; overflow-x: auto; }
+        .tcard-foot { padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border); font-size: var(--text-sm); color: var(--ink-secondary); background: var(--surface-subtle); }
+        .tcard-foot b { color: var(--ink); }
+
+        table.dr-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); margin: 0; box-shadow: none; }
+        .dr-table th { text-align: left; font-size: var(--text-xs); text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-muted); padding: 6px 6px; border-bottom: 1px solid var(--border); background: none; position: static; }
+        .dr-table td { padding: 5px 6px; border-bottom: 1px solid var(--surface-muted); vertical-align: middle; }
+        .dr-table tr:last-child td { border-bottom: none; }
+        .dr-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .dr-table .pos { color: var(--ink-muted); font-size: var(--text-xs); font-weight: 700; width: 3.2em; }
+        .dr-table .basis { color: var(--ink-muted); font-size: var(--text-xs); }
+        .dr-table tr.is-keeper td { background: var(--gold-soft); }
+        .dr-table tr.is-kept td { background: var(--success-soft); }
+        .dr-table tr.ineligible td { opacity: 0.5; }
+        .dr-table th.sortable { cursor: pointer; user-select: none; }
+        .dr-table th.sortable::after { content: ' ↕'; color: var(--ink-faint); }
+
+        .kbadge { display: inline-block; font-size: 10px; font-weight: 800; padding: 1px 6px; border-radius: 999px; background: var(--ink); color: #fff; margin-left: 4px; vertical-align: 1px; }
+        .flag { cursor: help; margin-left: 4px; }
+        .own-nom { color: var(--accent-strong); font-weight: 800; }
+        .muted { color: var(--ink-muted); }
+
+        .team-chip { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+        .team-chip .swatch { width: 4px; height: 18px; border-radius: 2px; }
+        .team-chip img { width: 20px; height: 20px; object-fit: contain; }
+
+        .panel-note { background: var(--accent-soft); border-left: 4px solid var(--accent); border-radius: var(--radius-sm); padding: var(--space-3) var(--space-4); margin-bottom: var(--space-4); font-size: var(--text-sm); color: var(--ink-secondary); }
+        .panel-note.forecast { background: var(--gold-soft); border-left-color: var(--gold); }
+        .panel-note.empty { background: var(--surface-muted); border-left-color: var(--border-strong); }
+
+        details.dr-details { margin: var(--space-4) 0; }
+        details.dr-details > summary { cursor: pointer; font-weight: 700; }
+        .scroll-x { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 0 var(--space-2); }
+
+        .planner-total.over { color: var(--danger); font-weight: 800; }
+        .planner input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+        .reset-btn { appearance: none; border: 1px solid var(--border-strong); background: var(--surface); border-radius: var(--radius-sm); padding: 2px 8px; font: inherit; font-size: var(--text-xs); cursor: pointer; margin-left: var(--space-2); }
+
+        @media (max-width: 640px) {
+            .team-grid, .team-grid.wide { grid-template-columns: 1fr; }
+            .dr-hero h1 { font-size: var(--text-2xl); }
+            .dr-back { position: static; display: inline-block; margin-bottom: var(--space-2); }
+            .dr-table .hide-sm { display: none; }
+            .dr-tab { font-size: var(--text-base); padding: var(--space-2) var(--space-3); }
+        }
+    </style>
+</head>
+<body>
+{%- macro team_chip(t) -%}
+<span class="team-chip" title="{{ t.name }}{% if t.owner %} · {{ t.owner }}{% endif %}">{% if t.swatch_css %}<span class="swatch" style="{{ t.swatch_css }}"></span>{% endif %}{% if t.logo %}<img src="{{ t.logo }}" alt="" loading="lazy" onerror="this.style.display='none'">{% endif %}{{ t.name }}</span>
+{%- endmacro -%}
+{%- macro team_head(t, extra='') -%}
+<div class="tcard-head">
+    <span class="swatch" style="{{ t.swatch_css }}"></span>
+    {% if t.logo %}<img src="{{ t.logo }}" alt="" loading="lazy" onerror="this.style.display='none'">{% endif %}
+    <div><div class="tcard-title">{{ t.name }}</div>{% if t.owner %}<div class="tcard-owner">{{ t.owner }}</div>{% endif %}</div>
+</div>
+{%- endmacro -%}
+<div class="container">
+    <div class="dr-hero">
+        <a class="dr-back" href="index.html">← League Hub</a>
+        <img src="{{ d.league_logo_url }}" alt="{{ d.league_name }}" class="dr-logo" />
+        <h1>Draft Room</h1>
+        <div class="dr-tagline">Auction history · Keeper prices · {{ d.forecast_year }} keeper forecast</div>
+    </div>
+
+    <div class="dr-tabs" role="tablist">
+        <button class="dr-tab" role="tab" data-tab="results" aria-selected="true">Draft Results</button>
+        <button class="dr-tab" role="tab" data-tab="keepers" aria-selected="false">Keepers</button>
+    </div>
+
+    {# ===================== DRAFT RESULTS ===================== #}
+    <section class="dr-panel" data-panel="results">
+        <div class="dr-controls">
+            <div><span class="dr-control-label">Season</span>
+                <span class="chips" data-chips="results-year">
+                {% for r in d.results %}<button class="chip" data-year="{{ r.year }}" aria-pressed="{{ 'true' if loop.first else 'false' }}">{{ r.year }}</button>{% endfor %}
+                </span>
+            </div>
+            <div><span class="dr-control-label">View</span>
+                <span class="chips" data-chips="results-view">
+                    <button class="chip" data-view="teams" aria-pressed="true">By Team</button>
+                    <button class="chip" data-view="nominations" aria-pressed="false">Nomination &amp; Purchase</button>
+                </span>
+            </div>
+        </div>
+
+        {% for r in d.results %}
+        <div class="dr-year" data-panel-year="results" data-year="{{ r.year }}" data-nominations="{{ 'yes' if r.nominations.available else 'no' }}" {% if not loop.first %}hidden{% endif %}>
+            <div class="summary-strip">
+                <span class="stat-pill"><b>${{ "{:,}".format(r.summary.spent) }}</b> spent</span>
+                <span class="stat-pill"><b>{{ r.summary.picks }}</b> players</span>
+                <span class="stat-pill"><b>{{ r.summary.keepers }}</b> keepers 🔒</span>
+                {% if r.summary.top_buy %}<span class="stat-pill">Top buy: <b>{{ r.summary.top_buy.name }} ${{ r.summary.top_buy.bid }}</b> ({{ r.summary.top_buy.team }})</span>{% endif %}
+            </div>
+
+            <div class="dr-view" data-view="teams">
+                <div class="team-grid">
+                {% for t in r.teams %}
+                    <div class="tcard">
+                        {{ team_head(t) }}
+                        <div class="tcard-body">
+                            <table class="dr-table">
+                                <thead><tr><th>Player</th><th class="pos">Pos</th><th class="num">$</th></tr></thead>
+                                <tbody>
+                                {% for p in t.picks %}
+                                <tr class="{{ 'is-keeper' if p.is_keeper }}">
+                                    <td>{% if p.is_keeper %}🔒 {% endif %}{{ p.name }}{% if p.is_keeper %}<span class="kbadge" title="Keeper year {{ p.keeper_year }}">K{{ p.keeper_year }}</span>{% endif %}</td>
+                                    <td class="pos">{{ p.position }}</td>
+                                    <td class="num">${{ p.bid }}</td>
+                                </tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="tcard-foot">Spent <b>${{ t.spent }}</b> · {{ t.count }} players{% if t.keepers %} · {{ t.keepers }} kept{% endif %}</div>
+                    </div>
+                {% endfor %}
+                </div>
+            </div>
+
+            <div class="dr-view" data-view="nominations" hidden>
+                {% if r.nominations.available %}
+                <details class="dr-details">
+                    <summary>Pre-draft keepers ({{ r.nominations.keepers|length }})</summary>
+                    <div class="scroll-x"><table class="dr-table">
+                        <thead><tr><th>Player</th><th class="pos">Pos</th><th>Team</th><th class="num">$</th></tr></thead>
+                        <tbody>{% for k in r.nominations.keepers %}<tr class="is-keeper"><td>🔒 {{ k.player }}</td><td class="pos">{{ k.position }}</td><td>{{ k.won_team }}</td><td class="num">${{ k.bid }}</td></tr>{% endfor %}</tbody>
+                    </table></div>
+                </details>
+                <div class="dr-controls">
+                    <div><span class="dr-control-label">Highlight team</span>
+                        <select class="nom-filter" aria-label="Highlight team">
+                            <option value="">All teams</option>
+                            {% for t in r.teams %}<option value="{{ t.team_id }}">{{ t.name }}</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+                <div class="scroll-x">
+                <table class="dr-table nom-table sortable-table">
+                    <thead><tr>
+                        <th class="num sortable" data-type="num">#</th>
+                        <th class="sortable">Nominated by</th>
+                        <th class="sortable">Player</th>
+                        <th class="pos sortable">Pos</th>
+                        <th class="sortable">Won by</th>
+                        <th class="num sortable" data-type="num">$</th>
+                    </tr></thead>
+                    <tbody>
+                    {% for n in r.nominations.rows %}
+                    <tr data-nom="{{ n.nom_team_id or '' }}" data-won="{{ n.won_team_id }}">
+                        <td class="num">{{ n.n }}</td>
+                        <td>{{ n.nom_team or '—' }}</td>
+                        <td>{{ n.player }}</td>
+                        <td class="pos">{{ n.position }}</td>
+                        <td>{{ n.won_team }}{% if n.own %} <span class="own-nom" title="Bought their own nomination">🎯</span>{% endif %}</td>
+                        <td class="num">${{ n.bid }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+                </div>
+                <details class="dr-details" open>
+                    <summary>Nomination stats by team</summary>
+                    <div class="scroll-x"><table class="dr-table sortable-table">
+                        <thead><tr><th class="sortable">Team</th><th class="num sortable" data-type="num">Nominated</th><th class="num sortable" data-type="num" title="Players a team nominated and then bought">Bought own 🎯</th><th class="num sortable" data-type="num">Avg $ of noms</th><th class="num sortable" data-type="num">Players won</th></tr></thead>
+                        <tbody>{% for s in r.nominations.team_stats %}<tr><td>{{ team_chip(s) }}</td><td class="num">{{ s.noms }}</td><td class="num">{{ s.own }}</td><td class="num">${{ s.avg_nom }}</td><td class="num">{{ s.won }}</td></tr>{% endfor %}</tbody>
+                    </table></div>
+                </details>
+                {% else %}
+                <div class="panel-note empty">Nomination order wasn't recorded for the {{ r.year }} draft. Purchase prices are on the By Team view.</div>
+                {% endif %}
+            </div>
+        </div>
+        {% endfor %}
+    </section>
+
+    {# ===================== KEEPERS ===================== #}
+    <section class="dr-panel" data-panel="keepers" hidden>
+        <div class="dr-controls">
+            <div><span class="dr-control-label">Season</span>
+                <span class="chips" data-chips="keepers-year">
+                {% for k in d.keepers %}<button class="chip{{ ' forecast' if k.is_forecast }}" data-year="{{ k.year }}" aria-pressed="{{ 'true' if loop.first else 'false' }}">{{ k.year }}{% if k.is_forecast %} Forecast{% endif %}</button>{% endfor %}
+                </span>
+            </div>
+            <div><span class="dr-control-label">View</span>
+                <span class="chips" data-chips="keepers-view">
+                    <button class="chip" data-view="teams" aria-pressed="true">By Team</button>
+                    <button class="chip" data-view="all" aria-pressed="false">All Players</button>
+                </span>
+            </div>
+        </div>
+
+        {% for k in d.keepers %}
+        {%- set prior = k.year - 1 -%}
+        <div class="dr-year" data-panel-year="keepers" data-year="{{ k.year }}" {% if not loop.first %}hidden{% endif %}>
+            {% if k.is_forecast %}
+            <div class="panel-note forecast">
+                <b>{{ k.year }} forecast</b> from {{ prior }} rosters{% if k.as_of_week %} as of Week {{ k.as_of_week }}{% else %} at season end{% endif %}.
+                Costs follow league rules: last price paid + ${{ d.rules.increments|join(' / +$') }} for keeper years 1–{{ d.rules.increments|length }} (then doubling), free-agent pickups ${{ d.rules.fa_cost }}.
+                Tick up to {{ d.rules.max_keepers }} players per team to plan a budget. Nothing is saved.
+            </div>
+            {% else %}
+            <div class="panel-note">
+                Keeper values going into the <b>{{ k.year }}</b> draft, from final {{ prior }} rosters. ✅ = kept; <b>Paid</b> is the price entered in ESPN.
+            </div>
+            {% endif %}
+
+            <div class="dr-view" data-view="teams">
+                <div class="team-grid wide">
+                {% for t in k.teams %}
+                    <div class="tcard{{ ' planner' if k.is_forecast }}" data-received="{{ t.received }}" data-sent="{{ t.sent }}" data-budget="{{ d.rules.budget }}" data-max="{{ d.rules.max_keepers }}">
+                        {{ team_head(t) }}
+                        <div class="tcard-body">
+                            <table class="dr-table">
+                                <thead><tr>
+                                    <th>{% if k.is_forecast %}Keep{% else %}Kept{% endif %}</th>
+                                    <th>Player</th><th class="pos">Pos</th>
+                                    <th class="num hide-sm">{{ prior }} pts</th>
+                                    <th class="num">Cost</th>
+                                    {% if not k.is_forecast %}<th class="num">Paid</th>{% endif %}
+                                    <th class="num" title="Keeper year">Yr</th>
+                                    <th class="hide-sm">Basis</th>
+                                </tr></thead>
+                                <tbody>
+                                {% for p in t.rows %}
+                                <tr class="{{ 'is-kept' if p.kept }}">
+                                    <td>{% if k.is_forecast %}<input type="checkbox" data-cost="{{ p.cost }}" aria-label="Keep {{ p.name }}">{% elif p.kept %}✅{% endif %}</td>
+                                    <td>{{ p.name }}
+                                        {%- if p.prior_rules_cost is not none %}<span class="flag" title="Kept in {{ prior }} at ${{ p.prior_paid }}; the rules price was ${{ p.prior_rules_cost }}. Cost here builds on the price actually paid.">⚠️</span>{% endif -%}
+                                        {%- if not k.is_forecast and p.kept and p.cost is not none and p.paid != p.cost %}<span class="flag" title="Paid ${{ p.paid }}; the rules price was ${{ p.cost }}.">⚠️</span>{% endif -%}
+                                        {%- if p.inferred %}<span class="flag" title="{{ p.basis }}">ⓘ</span>{% endif -%}
+                                        {%- if p.overridden %}<span class="flag" title="{{ p.basis }}">⚖️</span>{% endif -%}
+                                    </td>
+                                    <td class="pos">{{ p.position }}</td>
+                                    <td class="num hide-sm">{{ "%.1f"|format(p.total_points) }}</td>
+                                    <td class="num">{% if p.cost is not none %}${{ p.cost }}{% else %}—{% endif %}</td>
+                                    {% if not k.is_forecast %}<td class="num">{% if p.kept %}${{ p.paid }}{% endif %}</td>{% endif %}
+                                    <td class="num">K{{ p.keeper_year }}</td>
+                                    <td class="basis hide-sm">{{ p.basis }}</td>
+                                </tr>
+                                {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="tcard-foot">
+                            {% if k.is_forecast %}
+                            Keepers <b class="planner-count">0</b>/{{ d.rules.max_keepers }} · <b class="planner-cost">$0</b>
+                            {% if t.received %} · Budget received <b>${{ t.received }}</b>{% endif %}
+                            {% if t.sent %} · Budget sent <b>${{ t.sent }}</b>{% endif %}
+                            → Draft budget <b class="planner-total">${{ d.rules.budget - t.sent }}</b>
+                            <button class="reset-btn" type="button">Reset</button>
+                            {% else %}
+                            {{ t.kept_count }} kept · <b>${{ t.kept_total }}</b>{% if t.received or t.sent %} · traded budget {% if t.received %}+${{ t.received }}{% endif %}{% if t.sent %} −${{ t.sent }}{% endif %}{% endif %} → Draft budget <b>${{ t.budget }}</b>
+                            {% endif %}
+                            {% if t.budget_notes %}<div class="muted">{{ t.budget_notes|join(' · ') }}</div>{% endif %}
+                        </div>
+                    </div>
+                {% endfor %}
+                </div>
+            </div>
+
+            <div class="dr-view" data-view="all" hidden>
+                <div class="scroll-x">
+                <table class="dr-table sortable-table">
+                    <thead><tr>
+                        <th class="sortable">Player</th><th class="pos sortable">Pos</th><th class="sortable">Team</th>
+                        <th class="num sortable hide-sm" data-type="num">{{ prior }} pts</th>
+                        <th class="num sortable" data-type="num">Cost</th>
+                        {% if not k.is_forecast %}<th class="sortable">Kept</th><th class="num sortable" data-type="num">Paid</th>{% endif %}
+                        <th class="num sortable" data-type="num">Yr</th><th class="hide-sm">Basis</th>
+                    </tr></thead>
+                    <tbody>
+                    {% for p in k.all_rows %}
+                    <tr class="{{ 'is-kept' if p.kept }}">
+                        <td>{{ p.name }}{% if p.prior_rules_cost is not none or (not k.is_forecast and p.kept and p.cost is not none and p.paid != p.cost) %}<span class="flag" title="Price paid differs from the rules price">⚠️</span>{% endif %}</td>
+                        <td class="pos">{{ p.position }}</td>
+                        <td>{{ p.team_name }}</td>
+                        <td class="num hide-sm">{{ "%.1f"|format(p.total_points) }}</td>
+                        <td class="num" data-sort="{{ p.cost if p.cost is not none else -1 }}">{% if p.cost is not none %}${{ p.cost }}{% else %}—{% endif %}</td>
+                        {% if not k.is_forecast %}<td>{{ '✅' if p.kept }}</td><td class="num" data-sort="{{ p.paid or 0 }}">{% if p.kept %}${{ p.paid }}{% endif %}</td>{% endif %}
+                        <td class="num" data-sort="{{ p.keeper_year }}">K{{ p.keeper_year }}</td>
+                        <td class="basis hide-sm">{{ p.basis }}</td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+                </div>
+            </div>
+        </div>
+        {% endfor %}
+    </section>
+
+    <div class="footer" style="text-align:center;color:var(--ink-muted);font-size:var(--text-sm);margin:var(--space-6) 0;">
+        Generated {{ d.generated_date }} · Draft data from ESPN
+    </div>
+</div>
+
+<script>
+(function () {
+    var state = { tab: 'results', results: { year: null, view: 'teams' }, keepers: { year: null, view: 'teams' } };
+
+    function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+    function press(group, attr, value) {
+        $all('[data-chips="' + group + '"] .chip').forEach(function (c) {
+            c.setAttribute('aria-pressed', String(c.getAttribute(attr) === String(value)));
+        });
+    }
+
+    function render() {
+        $all('.dr-tab').forEach(function (t) { t.setAttribute('aria-selected', String(t.dataset.tab === state.tab)); });
+        $all('.dr-panel').forEach(function (p) { p.hidden = p.dataset.panel !== state.tab; });
+        ['results', 'keepers'].forEach(function (panel) {
+            var s = state[panel];
+            press(panel + '-year', 'data-year', s.year);
+            press(panel + '-view', 'data-view', s.view);
+            $all('[data-panel-year="' + panel + '"]').forEach(function (y) {
+                y.hidden = y.dataset.year !== String(s.year);
+                $all('.dr-view', y).forEach(function (v) { v.hidden = v.dataset.view !== s.view; });
+            });
+        });
+        var hash = '#' + state.tab + '/' + state[state.tab].year + '/' + state[state.tab].view;
+        if (location.hash !== hash) history.replaceState(null, '', hash);
+    }
+
+    function firstYear(panel) {
+        var c = document.querySelector('[data-chips="' + panel + '-year"] .chip');
+        return c ? c.dataset.year : null;
+    }
+    state.results.year = firstYear('results');
+    state.keepers.year = firstYear('keepers');
+
+    // Deep links: #keepers/2027/teams, #results/2025/nominations
+    var parts = location.hash.replace('#', '').split('/');
+    if (parts[0] === 'results' || parts[0] === 'keepers') {
+        state.tab = parts[0];
+        if (parts[1] && document.querySelector('[data-panel-year="' + parts[0] + '"][data-year="' + parts[1] + '"]')) state[parts[0]].year = parts[1];
+        if (parts[2]) state[parts[0]].view = parts[2];
+    }
+
+    $all('.dr-tab').forEach(function (t) { t.addEventListener('click', function () { state.tab = t.dataset.tab; render(); }); });
+    ['results', 'keepers'].forEach(function (panel) {
+        $all('[data-chips="' + panel + '-year"] .chip').forEach(function (c) {
+            c.addEventListener('click', function () { state[panel].year = c.dataset.year; render(); });
+        });
+        $all('[data-chips="' + panel + '-view"] .chip').forEach(function (c) {
+            c.addEventListener('click', function () { state[panel].view = c.dataset.view; render(); });
+        });
+    });
+
+    // Nomination team highlight
+    $all('.nom-filter').forEach(function (sel) {
+        sel.addEventListener('change', function () {
+            var table = sel.closest('.dr-view').querySelector('.nom-table');
+            $all('tbody tr', table).forEach(function (tr) {
+                var v = sel.value;
+                var hit = !v || tr.dataset.nom === v || tr.dataset.won === v;
+                tr.style.opacity = hit ? '' : '0.3';
+                tr.style.fontWeight = (v && tr.dataset.nom === v) ? '700' : '';
+            });
+        });
+    });
+
+    // Sortable tables
+    $all('.sortable-table').forEach(function (table) {
+        $all('th.sortable', table).forEach(function (th, idx) {
+            var colIndex = Array.prototype.indexOf.call(th.parentNode.children, th);
+            th.addEventListener('click', function () {
+                var asc = th.dataset.dir !== 'asc';
+                $all('th', table).forEach(function (h) { delete h.dataset.dir; });
+                th.dataset.dir = asc ? 'asc' : 'desc';
+                var numeric = th.dataset.type === 'num';
+                var body = table.tBodies[0];
+                var rows = $all('tr', body);
+                rows.sort(function (a, b) {
+                    var ca = a.children[colIndex], cb = b.children[colIndex];
+                    var va = ca.dataset.sort !== undefined ? ca.dataset.sort : ca.textContent.trim();
+                    var vb = cb.dataset.sort !== undefined ? cb.dataset.sort : cb.textContent.trim();
+                    if (numeric) { va = parseFloat(String(va).replace(/[^0-9.\-]/g, '')) || 0; vb = parseFloat(String(vb).replace(/[^0-9.\-]/g, '')) || 0; }
+                    var r = numeric ? va - vb : String(va).localeCompare(String(vb));
+                    return asc ? r : -r;
+                });
+                rows.forEach(function (r) { body.appendChild(r); });
+            });
+        });
+    });
+
+    // Keeper planner: budget - max(0, keepers - received) - sent
+    $all('.tcard.planner').forEach(function (card) {
+        var boxes = $all('input[type="checkbox"]', card);
+        var max = parseInt(card.dataset.max, 10), budget = parseInt(card.dataset.budget, 10);
+        var received = parseInt(card.dataset.received, 10) || 0, sent = parseInt(card.dataset.sent, 10) || 0;
+        function update() {
+            var picked = boxes.filter(function (b) { return b.checked; });
+            var cost = picked.reduce(function (s, b) { return s + (parseInt(b.dataset.cost, 10) || 0); }, 0);
+            boxes.forEach(function (b) { b.disabled = !b.checked && picked.length >= max; b.closest('tr').classList.toggle('is-kept', b.checked); });
+            card.querySelector('.planner-count').textContent = picked.length;
+            card.querySelector('.planner-cost').textContent = '$' + cost;
+            var total = budget - Math.max(0, cost - received) - sent;
+            var el = card.querySelector('.planner-total');
+            el.textContent = '$' + total;
+            el.classList.toggle('over', total < 0);
+        }
+        boxes.forEach(function (b) { b.addEventListener('change', update); });
+        card.querySelector('.reset-btn').addEventListener('click', function () { boxes.forEach(function (b) { b.checked = false; }); update(); });
+        update();
+    });
+
+    render();
+})();
+</script>
+</body>
+</html>

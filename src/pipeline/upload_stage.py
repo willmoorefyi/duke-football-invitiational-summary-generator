@@ -19,7 +19,10 @@ from .week_guard import ensure_week_played
 # elsewhere is excluded:
 #   league_history (~82 KB) - stored once under PK HISTORY#{league_id}; the
 #   aggregate and deploy stages fetch it from there, never from weekly items.
-UNSTORED_FIELDS = ('league_history',)
+#   keeper_roster (~30 KB) - current rosters for the Draft Room keeper forecast; the
+#   aggregate stage lifts it out of current_week so it is top-level here. Only the
+#   latest enhanced JSON is ever read for it.
+UNSTORED_FIELDS = ('league_history', 'keeper_roster')
 
 
 def strip_unstored_fields(data: Dict[str, Any]) -> Dict[str, Any]:

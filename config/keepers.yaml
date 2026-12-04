@@ -1,0 +1,53 @@
+# Keeper rules and traded keeper budget for the Draft Room page (drafts.html).
+#
+# Keeper cost for season S+1 is computed from the player's end-of-season-S roster entry:
+#   - acquired as a free agent / waiver (ESPN "ADD", incl. drop + re-add): fa_cost, keeper year 1
+#   - drafted or traded: price actually paid in the season-S draft + increments[keeper_year - 1]
+#     (beyond the listed years each step doubles: +80, +160, ...)
+# Each team keeps up to max_keepers and drafts with:
+#   budget - max(0, keeper_costs - budget_received) - budget_sent
+# (traded budget can only reduce the receiver's keeper costs; the sender always pays it).
+
+rules:
+  max_keepers: 3
+  budget: 200
+  fa_cost: 10
+  increments: [5, 10, 20, 40]
+  # Earliest season whose incoming keeper values are computed (needs the prior season's draft).
+  rules_effective_from: 2019
+
+# Traded keeper budget. Add an entry per trade; team ids are ESPN team ids
+# (1 O'ahu State Warriors, 2 Moore's Law, 7 Auckland Kiwi McKiwiface,
+# 9 The Williams Football Team, 12 Darnold Schwarzenegger, ...).
+# from_team_id may be null when the sending team isn't recorded. The team that gave up the
+# better player receives the budget (it reduces only their keeper costs); the sender pays it.
+budget_trades:
+  - season: 2027
+    to_team_id: 2
+    from_team_id: 12
+    amount: 20
+    note: "Jayden Daniels / J.K. Dobbins trade"
+  - season: 2027
+    to_team_id: 2
+    from_team_id: 7
+    amount: 15
+    note: "George Pickens / Malik Washington trade"
+  - season: 2027
+    to_team_id: 1
+    from_team_id: 9
+    amount: 15
+    note: "Saquon Barkley / Deshaun Watson trade"
+
+# A new owner taking over a team slot mid-season. ESPN only reports the CURRENT name and
+# owner for a season, so before the takeover week the predecessor is shown (that season's
+# draft, keepers going into it). Logos/colours link the two via config/team_logos.yaml aliases.
+team_successions:
+  - team_id: 11
+    season: 2026
+    week: 12
+    predecessor: {name: "Topless Fondue", owner: "Mark Conway"}
+    successor: {name: "Dipperless Fondue", owner: "Matthew Brooks"}
+
+# Commissioner rulings that replace the computed keeper cost.
+# - {season: 2027, player_id: 1234567, cost: 25, note: "why"}
+overrides: []

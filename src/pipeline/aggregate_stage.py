@@ -1037,8 +1037,11 @@ class AggregateStage(PipelineStage):
             )
 
             # Create enhanced structure
+            # Lift the keeper roster out of current_week so the upload stage's top-level
+            # UNSTORED_FIELDS strip keeps it out of the 400 KB weekly DynamoDB item.
+            current_week_data = {k: v for k, v in current_data.items() if k != 'keeper_roster'}
             enhanced_data = {
-                "current_week": current_data,
+                "current_week": current_week_data,
                 "season_context": {
                     "team_standings": team_standings,
                     "standings_progression": [
@@ -1067,6 +1070,7 @@ class AggregateStage(PipelineStage):
                     "standings_insights": standings_insights
                 },
                 "league_history": league_history,
+                "keeper_roster": current_data.get('keeper_roster', []),
                 "metadata": {
                     "aggregation_timestamp": datetime.now().isoformat(),
                     "dynamodb_record_id": dynamodb_record_id,

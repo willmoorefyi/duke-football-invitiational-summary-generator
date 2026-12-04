@@ -183,6 +183,14 @@ python -m pytest --cov=src tests/            # Test with coverage
 ./fantasy-extractor history info --league-id 123456
 ```
 
+### Draft Room (Auction History + Keepers)
+```bash
+./fantasy-extractor drafts sync                      # ESPN drafts + rosters 2018..now -> DynamoDB DRAFT#{league_id}
+./fantasy-extractor drafts sync --start-year 2026    # refresh one season (e.g. after the championship)
+./fantasy-extractor drafts generate [--deploy]       # render drafts.html (+ upload, hub rebuild, invalidation)
+# Traded keeper budget / rulings: edit config/keepers.yaml
+```
+
 ### Annual Recap / Fantasy Wrapped
 ```bash
 # Generate annual recap from DynamoDB (recommended)
@@ -427,7 +435,34 @@ Teams ranked by precise criteria in order:
 
 ## Recent Changes & Fixes
 
-### Season-Scoped Themes + 2026 Weekly Report Redesign (October 2026 - Latest)
+### Draft Room: Auction History + Keepers (December 2026 - Latest)
+- **Page**: `duke-football-invitational/drafts.html` (`drafts_s3_key()` / `drafts_public_url()` in `src/utils/urls.py`). A hub nav card links to it, shown only when `drafts_url` is set. The page has two tabs, Draft Results and Keepers, plus hash deep links (`#keepers/2027/teams`, `#results/2025/nominations`). It renders through the base env and `styles.css`, like hub and survivor.
+  - Draft Results: views by team and nomination & purchase.
+  - Keepers: past seasons and the next-season forecast with a client-side keeper/budget planner.
+  - Every season is pre-rendered, so the raw HTML is about 2 MB, about 170 KB gzipped (CloudFront compresses HTML). `_collapse_whitespace` drops template indentation.
+- **Source of truth is ESPN, not the commissioner's keeper spreadsheet.** The sheet had errors: it treated a keeper as year 1 whenever his prior-year price was blank, so Drake Maye and Drake London were undercharged in 2026 ($13 vs $18, $30 vs $45). The sheet also misspelled names. Key everything on ESPN player id.
+  - ESPN `mDraftDetail` has full auction drafts for 2018–2026, including `overallPickNumber`, `keeper` and `nominatingTeamId`.
+  - Picks are read from the raw payload (`build_draft_picks` in `src/extractors/draft_extractor.py`), because `espn_api`'s `BasePick` drops pick order and maps a keeper's nominator 0 to `None`.
+  - Roster `acquisitionType` (DRAFT/ADD/TRADE) tells a free-agent pickup apart from a drafted or traded player.
+- **Keeper engine** (`src/keepers/engine.py`, pure functions):
+  - Cost for S+1 = price **paid** in S + `increment(keeper_year)`, where `increments` = 5/10/20/40, doubling after year 4. Free agents (ADD) cost $10 at keeper year 1. TRADE with no season-S pick is also $10 K1, flagged `inferred`.
+  - `keeper_year` counts consecutive keeps, reset when a player wasn't kept or ended the prior season as ADD.
+  - Paid-vs-rules gaps surface as `prior_rules_cost` (⚠ on the page). History is never rewritten.
+  - Validated against ESPN: every 2023–2025 keeper price matches, and 2026 differs only for Maye and London. 2019–2022 show a handful of ⚠ (older rulings).
+- **Config**: `config/keepers.yaml` holds `rules`, a `budget_trades` ledger (`season`, `to_team_id`, `from_team_id`, `amount`, `note`) and `overrides`. It is resolved from the project root.
+  - Budget = `200 − max(0, keepers − received) − sent`.
+  - 2027 entries: Darnold → Moore's Law $20 (Daniels/Dobbins), Auckland → Moore's Law $15 (Pickens/Washington), Williams → O'ahu $15 (Saquon/Watson).
+  - `team_successions`: a new owner taking over a team slot mid-season. ESPN only reports the current name and owner, so the page shows the predecessor for that season's draft and earlier keeper views. Team 11 is Topless Fondue (Mark Conway) until 2026 week 12, then Dipperless Fondue (Matthew Brooks). The two are linked for history (Title Chase, logos) through the `team_logos.yaml` alias, but they are distinct owners.
+- **Storage**: `PK DRAFT#{league_id}` / `SK SEASON#{year}`, written by `DraftUploader` (`src/uploaders/draft_uploader.py`), about 80 KB per item.
+  - `drafts sync` writes teams, picks, `final_rosters` and `rosters_as_of_week` (None = final).
+  - Re-sync after the championship so the final rosters are stored. Keeper eligibility uses rosters after the championship.
+- **Weekly forecast rosters**: the extract stage adds `keeper_roster` (current rosters plus acquisition type) to the raw report. The aggregate stage **lifts it to a top-level enhanced key** (`UNSTORED_FIELDS` only strips top-level keys), and `UNSTORED_FIELDS` excludes it from the stored weekly item.
+- **Deploy**: `_generate_and_upload_hub` builds `drafts.html` (`_generate_and_upload_drafts`) **before** rendering the hub, and adds `drafts_s3_key` to the invalidation. The drafts page is best-effort, and it is skipped when no draft seasons are stored.
+  - Off-season: `drafts generate --deploy` rebuilds drafts + hub + survivor from the newest `is_latest_week` enhanced JSON and invalidates them.
+- **Team identity**: teams are labelled with their name in that season. Colour and logo come from the team's latest name through `config/team_logos.yaml`, which now has the Dipperless Fondue entry and alias.
+- **Tests**: `tests/test_keeper_engine.py` (rules, chain resets, trades, overrides, budgets, Maye/London) and `tests/test_draft_room.py` (raw pick parsing, item size under 350 KB, Decimal round-trip, page structure, hub card, aggregate lift + unstored strip, deploy ordering).
+
+### Season-Scoped Themes + 2026 Weekly Report Redesign (October 2026)
 - **Purpose**: Restyle 2026+ weekly reports for density (less scrolling) without changing how any earlier season's pages look when re-rendered.
 - **Theme selection**: `theme_for_season(season, page)` in `src/generators/templated_html_generator.py` picks a directory under `src/generators/templates/themes/` whose files override same-named base templates (Jinja `ChoiceLoader`, theme first). `_env_for(theme)` caches one environment per theme; `self.env` is the unthemed base (hub, survivor).
   - Season < 2026, any page → `themes/legacy/` (frozen `styles.css` / `playoff_styles.css` from before the Sept 2026 refresh, `9896a96^` — matches the deployed 2025 pages)
