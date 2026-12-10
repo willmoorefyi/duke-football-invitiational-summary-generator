@@ -210,7 +210,9 @@ Check the README.md or ask the user for the specific commands to run linting and
 ### Key Implementation Notes
 - **Award Calculation**: Handles tie games correctly, graceful negative case handling, optimal lineup algorithm
 - **DynamoDB Upload**: Multi-record strategy (`season_week` + `data_type_id` primary key), float-to-Decimal conversion
-- **Team renames**: owners can rename teams mid-season (2026 week 12: team 11 "Topless Fondue" → "Dipperless Fondue"). Per-team aggregations must identify teams by **id** and display the latest name. Name-keying split the team in two and crowned the renamed team Survivor champion a week late. `build_survivor_data()` and the aggregate stage's `_calculate_team_week_by_week`, `_calculate_multi_week_team_performance`, `_calculate_player_season_rollup` and `_calculate_positional_outliers` use `AggregateStage._latest_team_names()` / a matching id→latest-name map. Historical records (matchup history, award entries) intentionally keep the name the team had at the time.
+- **Team renames**: owners can rename teams mid-season (2026 week 12: team 11 "Topless Fondue" → "Dipperless Fondue"). Per-team aggregations must identify teams by **id** and display the latest name. Name-keying split the team in two and crowned the renamed team Survivor champion a week late. `build_survivor_data()` and the aggregate stage's `_calculate_team_week_by_week`, `_calculate_multi_week_team_performance`, `_calculate_player_season_rollup` and `_calculate_positional_outliers` use `AggregateStage._latest_team_names()` / a matching id→latest-name map. Historical records (matchup history, award entries) intentionally keep the name the team had at the time. Two more places follow the same rule:
+  - **Logos for old names:** `_create_team_logo_lookup` adds every name from `season_context.matchup_history`, resolved by team id to the current logo, unless `config/team_logos.yaml` has its own entry for the old name. Tables that keep the old name, such as the Weekly Totals max/min cells, then still show a logo.
+  - **Annual recap:** `AnnualRecapGenerator._directory()` builds an id → latest-name/logo map plus a name → id map. The team list, awards, season recap and team stats are keyed by id and labelled with the latest name. Weekly highlights keep the name the team had that week, with its logo resolved by id.
 - **400 KB item limit**: the `weekly_report` item holds the whole enhanced JSON, which grows ~10 KB/week (`season_context`). Week 12 of 2026 hit the limit, so `UNSTORED_FIELDS` in `src/pipeline/upload_stage.py` drops `league_history` (~82 KB, already stored under `HISTORY#{league_id}`) from the stored item. Never read `league_history` from a stored weekly item; fetch it via `HistoryUploader.fetch_league_history()`. Before adding new large fields to the enhanced JSON, check the stored size. **Future enhancement**: gzip `data` as a Binary attribute; readers (aggregate `_fetch_historical_data`, annual recap, `scripts/backfill_restyle.py`) must then accept both compressed and legacy items. See README "Item Size Limit".
 - **S3 Deploy**: Uploads to `will.moore.fyi` bucket, CloudFront invalidation (dist `E10BJV5LJCPKIE`), standardized naming
 - **Multi-Week Aggregation**: `_fetch_historical_data()` queries all previous weeks, creates `season_context` with running totals, performance trends, and weekly statistics
@@ -416,8 +418,11 @@ Previously, the application used ESPN's current season standings, causing **majo
 Teams ranked by precise criteria in order:
 1. **Wins** (most wins = higher rank)
 2. **Losses** (fewer losses = higher rank)
-3. **Points For** (more points scored = higher rank)
-4. **Points Against** (fewer points allowed = higher rank)
+3. **Head-to-head** among the teams tied on record (best win % in games between them, ties count half). This matches the league's ESPN setting `H2H_RECORD`. The step is skipped for a tied group if any team in it never played the others.
+4. **Points For** (more points scored = higher rank)
+5. **Points Against** (fewer points allowed = higher rank)
+
+`_rank_teams_by_performance()` applies this to both overall and division ranks. The head-to-head ledger is built in `_calculate_team_standings()` and kept out of the stored standings. Before December 2026 the ranking skipped step 3, so tied teams were ordered by points for and differed from ESPN; reports for past weeks keep that ordering unless re-aggregated.
 
 #### Implementation Details
 - **Matchup-Based Calculation**: All wins/losses/points derived from actual game results stored in DynamoDB

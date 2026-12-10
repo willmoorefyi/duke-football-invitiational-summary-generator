@@ -39,7 +39,7 @@ This Python application extracts comprehensive fantasy football data from ESPN l
 - **Player Performance**: Extract projected vs actual scores for all players with detailed statistics (QB: completions/attempts, passing/rushing yards and TDs; RB: rushing attempts, yards, TDs, receptions; WR/TE: receptions, receiving yards, TDs, targets; K: FG/XP made/attempted; D/ST: defensive stats)
 - **Injury Tracking**: Identify starters who are currently injured
 - **Weekly Awards**: Calculate 11 different weekly awards (MVP, MWP, SSL, McCollapse, etc.) with honorable mentions system for multiple eligible teams
-- **Ranking Algorithm**: Teams ranked by (1) wins, (2) losses, (3) points for, (4) points against for consistent historical accuracy
+- **Ranking Algorithm**: Teams ranked by (1) wins, (2) losses, (3) head-to-head among tied teams (ESPN `H2H_RECORD`), (4) points for, (5) points against for consistent historical accuracy
 - **HTML Website Generator**: Create shareable HTML reports using Jinja2 templates with league standings, awards, and game summaries
 - **Cloud Integration**: DynamoDB for persistence, S3 for hosting, CloudFront for distribution
 - **Season Analytics**: Multi-week historical data aggregation, standings progression, matchup statistics, and performance trends
@@ -926,7 +926,7 @@ Previously, the application used ESPN's current season standings, which caused *
 - **Matchup-Based Calculation**: Wins, losses, and points computed from actual game results
 - **Week-Specific Accuracy**: Week 5 reports show exactly what standings were after Week 5
 - **Historical Consistency**: Past reports remain accurate and don't change over time
-- **Ranking Algorithm**: Teams ranked by (1) wins, (2) losses, (3) points for, (4) points against
+- **Ranking Algorithm**: Teams ranked by (1) wins, (2) losses, (3) head-to-head among tied teams (ESPN `H2H_RECORD`), (4) points for, (5) points against
 
 ### Benefits
 ✅ **Historical Reports**: Past week reports show accurate standings for that point in time

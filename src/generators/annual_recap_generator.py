@@ -21,6 +21,60 @@ class AnnualRecapGenerator:
 
     def __init__(self, logger=None):
         self.logger = logger
+        self._dir_cache: Optional[Tuple[int, Dict[Any, Dict[str, Any]], Dict[str, Any]]] = None
+
+    # ---- team identity (renames) ------------------------------------------------
+    # Owners can rename a team mid-season (2026 wk 12: Topless Fondue -> Dipperless
+    # Fondue). Per-team season aggregates are keyed by team id and labelled with the
+    # team's LATEST name; per-week highlights keep the name the team had that week.
+    def _directory(self, weekly_reports: List[Dict[str, Any]]):
+        """(id -> latest division team dict with resolved logo, name -> id) for the season."""
+        key = id(weekly_reports)
+        if self._dir_cache and self._dir_cache[0] == key:
+            return self._dir_cache[1], self._dir_cache[2]
+        ordered = sorted(weekly_reports, key=lambda r: r.get('week') or 0)
+        teams: Dict[Any, Dict[str, Any]] = {}
+        name_to_id: Dict[str, Any] = {}
+        for report in ordered:
+            for division in report.get('divisions', []):
+                for team in division.get('teams', []):
+                    if team.get('id') is None:
+                        continue
+                    teams[team['id']] = dict(team)  # later weeks win -> latest name
+                    if team.get('name'):
+                        name_to_id[team['name']] = team['id']
+            for matchup in report.get('matchups', []):
+                for side in ('home_team', 'away_team'):
+                    t = matchup.get(side) or {}
+                    if t.get('name') and t.get('id') is not None:
+                        name_to_id.setdefault(t['name'], t['id'])
+        for tid, team in teams.items():
+            team['logo'] = self._configured_logo(team.get('name', '')) or team.get('logo', '')
+        self._dir_cache = (key, teams, name_to_id)
+        return teams, name_to_id
+
+    @staticmethod
+    def _configured_logo(name: str) -> str:
+        try:
+            try:
+                from ..utils.config import get_config
+            except ImportError:
+                from utils.config import get_config
+            return get_config().team_logos.get_logo_url(name) or ''
+        except Exception:
+            return ''
+
+    def _resolve_logo(self, weekly_reports, name: str, team_id=None, fallback: str = '') -> str:
+        """Logo for a team as named in a given week: config for that name, else the team's
+        current logo (by id), else whatever the report carried."""
+        configured = self._configured_logo(name) if name else ''
+        if configured:
+            return configured
+        teams, name_to_id = self._directory(weekly_reports)
+        tid = team_id if team_id is not None else name_to_id.get(name)
+        if tid in teams and teams[tid].get('logo'):
+            return teams[tid]['logo']
+        return fallback
 
     def generate(self, weekly_reports: List[Dict[str, Any]], output_path: str) -> str:
         """
@@ -97,22 +151,21 @@ class AnnualRecapGenerator:
         if not weekly_reports:
             return {'teams': [], 'weeklyStandings': [], 'weeklyRecords': []}
 
-        # Extract teams from first report
-        first_report = weekly_reports[0]
+        # Team list keyed by id, with each team's latest name (handles renames)
+        directory, _ = self._directory(weekly_reports)
         teams = []
         team_id_to_info = {}
 
         # Build team list
-        for division in first_report.get('divisions', []):
-            for team in division.get('teams', []):
-                team_info = {
-                    'id': team['id'],
-                    'name': team['name'],
-                    'logo': team.get('logo', ''),
-                    'owner': team.get('owner', '')
-                }
-                teams.append(team_info)
-                team_id_to_info[team['id']] = team_info
+        for team in directory.values():
+            team_info = {
+                'id': team['id'],
+                'name': team['name'],
+                'logo': team.get('logo', ''),
+                'owner': team.get('owner', '')
+            }
+            teams.append(team_info)
+            team_id_to_info[team['id']] = team_info
 
         # Sort teams by ID for consistency
         teams.sort(key=lambda t: t['id'])
@@ -239,6 +292,8 @@ class AnnualRecapGenerator:
             'clapper_collapse': {'title': 'Jason Garrett "The Clapper" Award', 'icon': '👏'},
         }
 
+        directory, name_to_id = self._directory(weekly_reports)
+
         # Collect award winners by week
         for report in weekly_reports:
             week = report.get('week')
@@ -250,9 +305,11 @@ class AnnualRecapGenerator:
                 if award_data:
                     team_name = award_data.get('team_name')
                     if team_name:
+                        # Key by team id so a renamed team's awards stay together
+                        team_key = name_to_id.get(team_name, team_name)
                         # Build stat description based on award type
                         stat_desc = self._build_award_stat_description(award_id, award_data)
-                        award_tracker[award_id][team_name].append({
+                        award_tracker[award_id][team_key].append({
                             'week': week,
                             'stat': stat_desc,
                             'raw_data': award_data
@@ -277,10 +334,15 @@ class AnnualRecapGenerator:
             winners = []
             for winner_team in winner_teams:
                 winner_details = award_tracker[award_id][winner_team]
-                team_logo = self._get_team_logo(weekly_reports, winner_team)
+                if winner_team in directory:
+                    display_name = directory[winner_team].get('name', '')
+                    team_logo = directory[winner_team].get('logo', '')
+                else:
+                    display_name = winner_team
+                    team_logo = self._get_team_logo(weekly_reports, winner_team)
 
                 winners.append({
-                    'teamName': winner_team,
+                    'teamName': display_name,
                     'logo': team_logo,
                     'count': max_count,
                     'details': [{'week': d['week'], 'stat': d['stat']} for d in winner_details]
@@ -333,13 +395,13 @@ class AnnualRecapGenerator:
             return str(award_data)
 
     def _get_team_logo(self, weekly_reports: List[Dict[str, Any]], team_name: str) -> str:
-        """Find a team's logo from weekly reports."""
+        """Find a team's logo (config first, then by team id, then the reports)."""
         for report in weekly_reports:
             for division in report.get('divisions', []):
                 for team in division.get('teams', []):
                     if team.get('name') == team_name:
-                        return team.get('logo', '')
-        return ''
+                        return self._resolve_logo(weekly_reports, team_name, team.get('id'), team.get('logo', ''))
+        return self._resolve_logo(weekly_reports, team_name)
 
     def _aggregate_weekly_highlights(self, weekly_reports: List[Dict[str, Any]]) -> Dict[str, Any]:
         """
@@ -401,7 +463,8 @@ class AnnualRecapGenerator:
                     winners.append({
                         'teamId': winner_team.get('id'),
                         'name': winner_team.get('name'),
-                        'logo': winner_team.get('logo', '')
+                        'logo': self._resolve_logo(weekly_reports, winner_team.get('name', ''),
+                                                   winner_team.get('id'), winner_team.get('logo', ''))
                     })
 
             weeks_list.append({
@@ -409,7 +472,8 @@ class AnnualRecapGenerator:
                 'highestScorer': {
                     'teamId': highest['team'].get('id'),
                     'teamName': highest['team'].get('name'),
-                    'logo': highest['team'].get('logo', ''),
+                    'logo': self._resolve_logo(weekly_reports, highest['team'].get('name', ''),
+                                               highest['team'].get('id'), highest['team'].get('logo', '')),
                     'score': highest['score'],
                     'bgColor': highest['team'].get('bg_color', 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)'),
                     'fontColor': highest['team'].get('font_color', '#ffffff')
@@ -417,7 +481,8 @@ class AnnualRecapGenerator:
                 'lowestScorer': {
                     'teamId': lowest['team'].get('id'),
                     'teamName': lowest['team'].get('name'),
-                    'logo': lowest['team'].get('logo', ''),
+                    'logo': self._resolve_logo(weekly_reports, lowest['team'].get('name', ''),
+                                               lowest['team'].get('id'), lowest['team'].get('logo', '')),
                     'score': lowest['score'],
                     'bgColor': lowest['team'].get('bg_color', 'linear-gradient(135deg, #f093fb 0%, #f5576c 100%)'),
                     'fontColor': lowest['team'].get('font_color', '#ffffff')
@@ -458,13 +523,12 @@ class AnnualRecapGenerator:
         # Get team info mapping
         team_id_to_info = {}
         if weekly_reports:
-            for division in weekly_reports[0].get('divisions', []):
-                for team in division.get('teams', []):
-                    team_id_to_info[team['id']] = {
-                        'name': team['name'],
-                        'logo': team.get('logo', ''),
-                        'id': team['id']
-                    }
+            for team in self._directory(weekly_reports)[0].values():
+                team_id_to_info[team['id']] = {
+                    'name': team['name'],
+                    'logo': team.get('logo', ''),
+                    'id': team['id']
+                }
 
         # Process each week
         for report in weekly_reports:
@@ -734,15 +798,14 @@ class AnnualRecapGenerator:
         # Get team info
         team_id_to_info = {}
         if weekly_reports:
-            for division in weekly_reports[0].get('divisions', []):
-                for team in division.get('teams', []):
-                    team_id_to_info[team['id']] = {
-                        'teamId': team['id'],
-                        'teamName': team['name'],
-                        'logo': team.get('logo', ''),
-                        'bgColor': team.get('bg_color', 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)'),
-                        'fontColor': team.get('font_color', '#ffffff')
-                    }
+            for team in self._directory(weekly_reports)[0].values():
+                team_id_to_info[team['id']] = {
+                    'teamId': team['id'],
+                    'teamName': team['name'],
+                    'logo': team.get('logo', ''),
+                    'bgColor': team.get('bg_color', 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)'),
+                    'fontColor': team.get('font_color', '#ffffff')
+                }
 
         # Process each week
         for report in weekly_reports:
