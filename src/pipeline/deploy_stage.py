@@ -15,7 +15,7 @@ from typing import Dict, List, Any, Optional, Tuple
 from .base import PipelineStage
 from ..generators.templated_html_generator import TemplatedFantasyHTMLGenerator
 from ..utils.s3_deploy import upload_html_string, invalidate_cloudfront_cache
-from ..utils.urls import weekly_report_s3_key
+from ..utils.urls import weekly_report_s3_key, drafts_s3_key, drafts_public_url
 
 # AWS imports
 try:
@@ -106,6 +106,8 @@ class DeployStage(PipelineStage):
                 s3_keys.append(overview_metadata['hub']['s3_key'])
             if overview_metadata.get('hub', {}).get('survivor_s3_key'):
                 s3_keys.append(overview_metadata['hub']['survivor_s3_key'])
+            if overview_metadata.get('hub', {}).get('drafts_s3_key'):
+                s3_keys.append(overview_metadata['hub']['drafts_s3_key'])
 
             # Invalidate CloudFront cache
             invalidation_id = self._invalidate_cloudfront_cache(s3_keys)
@@ -326,6 +328,11 @@ class DeployStage(PipelineStage):
             if t.get('name')
         ]
 
+        # Draft Room page first, so the hub only links to it once it exists.
+        drafts_key = self._generate_and_upload_drafts(generator, s3_client, bucket_name, json_data, html_dir)
+        drafts_url = drafts_public_url(bucket_name) if (
+            drafts_key or self._s3_object_exists(s3_client, bucket_name, drafts_s3_key())) else None
+
         hub_data = generator.build_hub_data(
             current_season=season,
             current_week=current_week.get('week'),
@@ -336,6 +343,7 @@ class DeployStage(PipelineStage):
             available_recap_years=recap_years,
             team_logos=team_logos,
             current_teams=current_teams,
+            drafts_url=drafts_url,
         )
 
         hub_output_path = html_dir / "hub.html"
@@ -352,6 +360,8 @@ class DeployStage(PipelineStage):
 
         result = {"s3_key": hub_key, "cloudfront_url": f"https://{bucket_name}/{hub_key}",
                   "local_path": str(hub_output_path)}
+        if drafts_key:
+            result['drafts_s3_key'] = drafts_key
 
         # Survivor pool page (best-effort; linked from the hub nav card).
         try:
@@ -372,6 +382,45 @@ class DeployStage(PipelineStage):
             self.logger.warning(f"Failed to generate/upload survivor page: {e}")
 
         return result
+
+    def _generate_and_upload_drafts(self, generator, s3_client, bucket_name: str,
+                                    json_data: Dict[str, Any], html_dir: Path) -> Optional[str]:
+        """Best-effort: build the Draft Room page from stored draft seasons + current rosters.
+
+        Returns the uploaded S3 key, or None if there is no stored draft data or anything fails.
+        """
+        try:
+            league_id = getattr(self.config.league, 'league_id', None)
+            if league_id is None:
+                return None
+            from ..uploaders.draft_uploader import DraftUploader
+            from ..generators.draft_page_generator import render_drafts_from_enhanced
+            session = self._get_boto3_session()
+            uploader = DraftUploader(dynamodb_resource=session.resource('dynamodb'),
+                                     table_name=self.config.pipeline.aws.dynamodb_table)
+            seasons = uploader.fetch_all_seasons(league_id)
+            if not seasons:
+                self.logger.info("No stored draft seasons (run `drafts sync`); skipping Draft Room page")
+                return None
+            drafts_path = html_dir / "drafts.html"
+            render_drafts_from_enhanced(generator, seasons, json_data, str(drafts_path))
+            key = drafts_s3_key()
+            s3_client.upload_file(
+                str(drafts_path), bucket_name, key,
+                ExtraArgs={'ContentType': 'text/html', 'CacheControl': 'public, max-age=3600'},
+            )
+            self.logger.info(f"Uploaded Draft Room page to s3://{bucket_name}/{key}")
+            return key
+        except Exception as e:
+            self.logger.warning(f"Failed to generate/upload Draft Room page: {e}")
+            return None
+
+    def _s3_object_exists(self, s3_client, bucket_name: str, key: str) -> bool:
+        try:
+            s3_client.head_object(Bucket=bucket_name, Key=key)
+            return True
+        except Exception:
+            return False
 
     def _discover_years(self, s3_client, bucket_name: str, prefix: str, pattern: str) -> set:
         """

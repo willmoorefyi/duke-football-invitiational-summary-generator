@@ -21,6 +21,7 @@ team_logos:
     "The Williams Football Team": "WilliamsFootballTeamAll.png"
     "Opportune Play Odunze": "OpportunePlayOdunzeAll.png"
     "Auckland Kiwi McKiwiface": "auckland-kiwi-mckiwiface.png"
+    "Dipperless Fondue": "DipperlessFondueAll.png"   # successor to Topless Fondue (2026 wk 12)
 
   # Renamed teams: map a former team name to its CURRENT canonical name so
   # historical references (e.g. the hub's champions roll and Title Chase) inherit
@@ -30,6 +31,7 @@ team_logos:
     "DC Warriors": "O'ahu State Warriors"                # Richard Williams
     "Three-Down Hacks": "Opportune Play Odunze"          # Jason Geder
     "Baghdad Football Team": "Auckland Kiwi McKiwiface"  # Mark Green
+    "Topless Fondue": "Dipperless Fondue"                # Matthew Brooks
     # Add more as owners rename, e.g.:
     # "Old Team Name": "Current Team Name"
 
@@ -40,6 +42,9 @@ team_logos:
     "Auckland Kiwi McKiwiface":
       type: "solid"
       css_value: "rgb(114, 153, 81)"   # accents: black, white, rgb(160,114,70)
+    "Dipperless Fondue":
+      type: "solid"
+      css_value: "rgb(35, 50, 98)"     # same as Topless Fondue
     # Add more teams here in the same shape (type: solid|gradient, css_value: ...)
 
   # Alternative: Direct URL mapping (if you prefer full URLs)

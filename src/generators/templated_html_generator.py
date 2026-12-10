@@ -259,6 +259,7 @@ class TemplatedFantasyHTMLGenerator:
             seasons=hub_data.get('seasons', []),
             title_chase=hub_data.get('title_chase', []),
             survivor_url=hub_data.get('survivor_url'),
+            drafts_url=hub_data.get('drafts_url'),
         )
 
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -474,6 +475,7 @@ class TemplatedFantasyHTMLGenerator:
         available_recap_years: Optional[Any] = None,
         team_logos: Optional[Dict[str, str]] = None,
         current_teams: Optional[list] = None,
+        drafts_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Assemble the hub_data contract for generate_hub_page from a current season
@@ -641,6 +643,7 @@ class TemplatedFantasyHTMLGenerator:
             'seasons': seasons,
             'title_chase': title_chase,
             'survivor_url': f"{base_path}/survivor.html",
+            'drafts_url': drafts_url,
         }
 
     def _prepare_overview_template_variables(self, data: Dict[str, Any], base_url: str) -> Dict[str, Any]:
@@ -906,9 +909,38 @@ class TemplatedFantasyHTMLGenerator:
                 if configured:
                     team_logo_lookup[team_name] = configured
         except Exception:
-            pass
+            team_logos_cfg = None
 
+        # Names a team used earlier in the season (renames) resolve through the team id:
+        # season tables (Weekly Totals max/min, etc.) keep the name the team had that
+        # week, so without this an old name finds no logo.
+        self._add_historical_team_logos(data, team_logo_lookup, team_logos_cfg)
         return team_logo_lookup
+
+    def _add_historical_team_logos(self, data: Dict[str, Any], lookup: Dict[str, str],
+                                   team_logos_cfg=None) -> None:
+        full = getattr(self, 'full_data', None) or {}
+        if not (full is data or full.get('current_week') is data):
+            return  # only trust season context that belongs to this report
+        weekly = (full.get('season_context', {}).get('matchup_history', {}) or {}).get('weekly_results', {}) or {}
+        weeks = weekly.values() if isinstance(weekly, dict) else weekly
+        current_logo_by_id: Dict[str, str] = {}
+        for division in data.get('divisions', []):
+            for team in division.get('teams', []):
+                logo = lookup.get(team.get('name', '')) or team.get('logo', '')
+                if team.get('id') is not None and logo:
+                    current_logo_by_id[str(team['id'])] = logo
+        for matchups in weeks:
+            for m in matchups or []:
+                for side in ('home_team', 'away_team'):
+                    team = m.get(side) or {}
+                    name, tid = team.get('name'), team.get('id')
+                    if not name or name in lookup:
+                        continue
+                    configured = team_logos_cfg.get_logo_url(name) if team_logos_cfg else None
+                    logo = configured or current_logo_by_id.get(str(tid), '')
+                    if logo:
+                        lookup[name] = logo
 
     def _render_logo_filter(self, logo_url: str, team_name: str) -> Markup:
         """Jinja2 filter for rendering team logos."""

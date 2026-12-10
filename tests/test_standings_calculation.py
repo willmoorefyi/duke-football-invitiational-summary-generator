@@ -263,3 +263,79 @@ class TestStandingsCalculation:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+class TestHeadToHeadTiebreak:
+    """Ties in record are broken by head-to-head (ESPN rule H2H_RECORD) before points for."""
+
+    def setup_method(self):
+        self.stage = AggregateStage(league_id=12345, dry_run=True)
+        self.stage.logger = Mock()
+
+    @staticmethod
+    def _week(week, matchups, divisions=None):
+        divisions = divisions or [{'name': 'East', 'teams': [
+            {'id': i, 'name': f'Team {i}'} for i in range(1, 5)]}]
+        return {
+            'week': week,
+            'divisions': divisions,
+            'matchups': [
+                {'home_team': {'id': h}, 'away_team': {'id': a},
+                 'home_score': hs, 'away_score': as_}
+                for h, a, hs, as_ in matchups
+            ],
+        }
+
+    def test_two_way_tie_uses_head_to_head_over_points_for(self):
+        # Team 1 beats Team 2 head-to-head, but Team 2 scores far more overall.
+        weeks = [
+            self._week(1, [(1, 2, 101, 100), (3, 4, 90, 80)]),
+            self._week(2, [(1, 3, 80, 90), (2, 4, 200, 80)]),
+        ]
+        standings = self.stage._calculate_team_standings(weeks, 2)
+
+        assert standings[1]['wins'] == standings[2]['wins'] == 1
+        assert standings[2]['points_for'] > standings[1]['points_for']
+        assert standings[1]['overall_rank'] < standings[2]['overall_rank']
+        assert standings[1]['division_rank'] < standings[2]['division_rank']
+
+    def test_tied_teams_that_never_met_fall_back_to_points_for(self):
+        weeks = [self._week(1, [(1, 3, 120, 100), (2, 4, 110, 100)])]
+        standings = self.stage._calculate_team_standings(weeks, 1)
+
+        assert standings[1]['overall_rank'] == 1
+        assert standings[2]['overall_rank'] == 2
+
+    def test_three_way_tie_uses_record_among_tied_teams(self):
+        # Teams 1, 2, 3 all finish 2-2. Among themselves: 1 is 2-0, 2 is 1-1, 3 is 0-2.
+        # Team 3 has the most points for, Team 1 the fewest.
+        divisions = [{'name': 'East', 'teams': [{'id': i, 'name': f'Team {i}'} for i in range(1, 7)]}]
+        weeks = [
+            self._week(1, [(1, 2, 90, 89), (3, 4, 200, 10), (5, 6, 100, 90)], divisions),
+            self._week(2, [(1, 3, 90, 89), (2, 4, 150, 10), (5, 6, 100, 90)], divisions),
+            self._week(3, [(2, 3, 100, 99), (1, 4, 10, 20), (5, 6, 100, 90)], divisions),
+            self._week(4, [(1, 5, 10, 20), (2, 6, 80, 150), (3, 4, 200, 10)], divisions),
+        ]
+        standings = self.stage._calculate_team_standings(weeks, 4)
+
+        for tid in (1, 2, 3):
+            assert (standings[tid]['wins'], standings[tid]['losses']) == (2, 2)
+        assert standings[3]['points_for'] > standings[2]['points_for'] > standings[1]['points_for']
+        assert [standings[t]['overall_rank'] for t in (1, 2, 3)] == [2, 3, 4]
+
+    def test_head_to_head_tie_game_counts_half(self):
+        # 1 and 2 tie each other, then split results elsewhere; H2H is even -> points for decides.
+        weeks = [
+            self._week(1, [(1, 2, 100, 100), (3, 4, 90, 80)]),
+            self._week(2, [(1, 3, 150, 90), (2, 4, 120, 80)]),
+        ]
+        standings = self.stage._calculate_team_standings(weeks, 2)
+
+        assert standings[1]['overall_rank'] < standings[2]['overall_rank']
+
+    def test_head_to_head_ledger_not_added_to_stored_standings(self):
+        weeks = [self._week(1, [(1, 2, 101, 100), (3, 4, 90, 80)])]
+        standings = self.stage._calculate_team_standings(weeks, 1)
+
+        assert set(standings[1].keys()) == {
+            'id', 'name', 'division', 'owner', 'abbreviation', 'logo', 'wins', 'losses',
+            'ties', 'points_for', 'points_against', 'overall_rank', 'division_rank'}

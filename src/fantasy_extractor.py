@@ -116,6 +116,9 @@ class FantasyFootballExtractor:
             # Build the full draft board (auction prices) for season-anchored analysis
             draft_board = self.player_extractor.extract_draft_board()
 
+            # Current rosters + acquisition type for the Draft Room keeper forecast
+            keeper_roster = self.player_extractor.extract_keeper_roster()
+
             # Create the weekly report
             report = WeeklyReport(
                 league_id=self.league_id,
@@ -127,7 +130,8 @@ class FantasyFootballExtractor:
                 matchups=matchups,
                 injured_starters=injured_starters,
                 awards=awards,
-                draft_board=draft_board
+                draft_board=draft_board,
+                keeper_roster=keeper_roster
             )
 
             self.logger.info(f"Successfully generated weekly report for week {target_week}")

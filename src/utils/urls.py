@@ -47,3 +47,16 @@ def weekly_report_public_url(season, week, bucket: str = DEFAULT_BUCKET) -> str:
 def survivor_public_url(bucket: str = DEFAULT_BUCKET) -> str:
     """Public URL for the season-long Survivor pool page."""
     return f"{_base_url(bucket)}/duke-football-invitational/survivor.html"
+
+
+DRAFTS_S3_KEY = "duke-football-invitational/drafts.html"
+
+
+def drafts_s3_key() -> str:
+    """S3 key for the Draft Room page (auction history + keepers)."""
+    return DRAFTS_S3_KEY
+
+
+def drafts_public_url(bucket: str = DEFAULT_BUCKET) -> str:
+    """Public URL for the Draft Room page."""
+    return f"{_base_url(bucket)}/{DRAFTS_S3_KEY}"

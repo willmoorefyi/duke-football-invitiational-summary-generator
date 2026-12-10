@@ -1037,8 +1037,11 @@ class AggregateStage(PipelineStage):
             )
 
             # Create enhanced structure
+            # Lift the keeper roster out of current_week so the upload stage's top-level
+            # UNSTORED_FIELDS strip keeps it out of the 400 KB weekly DynamoDB item.
+            current_week_data = {k: v for k, v in current_data.items() if k != 'keeper_roster'}
             enhanced_data = {
-                "current_week": current_data,
+                "current_week": current_week_data,
                 "season_context": {
                     "team_standings": team_standings,
                     "standings_progression": [
@@ -1067,6 +1070,7 @@ class AggregateStage(PipelineStage):
                     "standings_insights": standings_insights
                 },
                 "league_history": league_history,
+                "keeper_roster": current_data.get('keeper_roster', []),
                 "metadata": {
                     "aggregation_timestamp": datetime.now().isoformat(),
                     "dynamodb_record_id": dynamodb_record_id,
@@ -1439,6 +1443,9 @@ class AggregateStage(PipelineStage):
             current_data = all_weeks_data[-1] if all_weeks_data else {}
             team_standings = self._initialize_team_standings(current_data)
             team_ids = set(team_standings.keys())
+            # Head-to-head records ({team_id: {opponent_id: [w, l, t]}}) for tiebreaks.
+            # Kept out of team_standings so the stored/enhanced JSON shape is unchanged.
+            head_to_head: Dict[Any, Dict[Any, List[int]]] = {}
 
             # Iterate through regular season weeks only
             for week_data in all_weeks_data:
@@ -1451,11 +1458,11 @@ class AggregateStage(PipelineStage):
 
                 # Process matchups for standings
                 for matchup in week_data.get('matchups', []):
-                    self._process_matchup_for_standings(matchup, team_standings)
+                    self._process_matchup_for_standings(matchup, team_standings, head_to_head)
 
             # Calculate overall and division rankings
-            self._calculate_overall_ranks(team_standings)
-            self._calculate_division_ranks(team_standings)
+            self._calculate_overall_ranks(team_standings, head_to_head)
+            self._calculate_division_ranks(team_standings, head_to_head)
 
             self.logger.info(f"Successfully computed standings for {len(team_standings)} teams from matchups")
             return team_standings
@@ -1503,7 +1510,8 @@ class AggregateStage(PipelineStage):
 
         return team_standings
 
-    def _process_matchup_for_standings(self, matchup: Dict[str, Any], standings: Dict[str, Any]) -> None:
+    def _process_matchup_for_standings(self, matchup: Dict[str, Any], standings: Dict[str, Any],
+                                       head_to_head: Optional[Dict[Any, Dict[Any, List[int]]]] = None) -> None:
         """
         Process a single matchup and update team standings.
 
@@ -1512,6 +1520,8 @@ class AggregateStage(PipelineStage):
         Args:
             matchup: Matchup data containing teams and scores
             standings: Team standings dictionary (modified in place)
+            head_to_head: Optional head-to-head ledger (modified in place),
+                ``{team_id: {opponent_id: [wins, losses, ties]}}``
         """
         home_team = matchup.get('home_team', {})
         away_team = matchup.get('away_team', {})
@@ -1540,47 +1550,101 @@ class AggregateStage(PipelineStage):
             standings[home_id]['ties'] += 1
             standings[away_id]['ties'] += 1
 
-    def _calculate_overall_ranks(self, team_standings: Dict[str, Any]) -> None:
-        """
-        Calculate overall league rankings for all teams.
+        if head_to_head is not None:
+            home_rec = head_to_head.setdefault(home_id, {}).setdefault(away_id, [0, 0, 0])
+            away_rec = head_to_head.setdefault(away_id, {}).setdefault(home_id, [0, 0, 0])
+            if home_score > away_score:
+                home_rec[0] += 1
+                away_rec[1] += 1
+            elif away_score > home_score:
+                away_rec[0] += 1
+                home_rec[1] += 1
+            else:
+                home_rec[2] += 1
+                away_rec[2] += 1
 
-        Uses the existing ranking algorithm based on:
-        1. Wins (most)
-        2. Losses (fewest)
-        3. Points For (most)
-        4. Points Against (fewest)
+    def _calculate_overall_ranks(self, team_standings: Dict[str, Any],
+                                 head_to_head: Optional[Dict[Any, Dict[Any, List[int]]]] = None) -> None:
+        """
+        Calculate overall league rankings for all teams (see
+        ``_rank_teams_by_performance`` for the ordering rules).
 
         Args:
             team_standings: Dictionary of team standings (modified in place)
+            head_to_head: Head-to-head ledger used to break ties in record
         """
         teams_list = list(team_standings.values())
-        ranked_teams = self._rank_teams_by_performance(teams_list)
+        ranked_teams = self._rank_teams_by_performance(teams_list, head_to_head)
 
         for rank, team in enumerate(ranked_teams, 1):
             team_standings[team['id']]['overall_rank'] = rank
 
-    def _rank_teams_by_performance(self, teams: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _rank_teams_by_performance(self, teams: List[Dict[str, Any]],
+                                   head_to_head: Optional[Dict[Any, Dict[Any, List[int]]]] = None
+                                   ) -> List[Dict[str, Any]]:
         """
-        Rank teams based on performance criteria:
+        Rank teams the way ESPN does for this league (tiebreak rule ``H2H_RECORD``):
         1. Wins (most)
         2. Losses (fewest)
-        3. Points for (most)
-        4. Points against (fewest)
+        3. Head-to-head record among the teams tied on that record (best
+           win percentage, ties counting half). Applied only when every tied
+           team has played at least one of the others; otherwise skipped.
+        4. Points for (most)
+        5. Points against (fewest)
 
         Args:
             teams: List of team standing dictionaries
+            head_to_head: ``{team_id: {opponent_id: [w, l, t]}}``. When omitted,
+                the head-to-head step is skipped.
 
         Returns:
             List of teams sorted by ranking criteria
         """
-        return sorted(teams, key=lambda team: (
-            -team['wins'],              # More wins = better (negative for desc)
-            team['losses'],             # Fewer losses = better
-            -team['points_for'],        # More points for = better
-            team['points_against']      # Fewer points against = better
-        ))
+        def fallback_key(team):
+            return (-team['points_for'], team['points_against'])
 
-    def _calculate_division_ranks(self, team_standings: Dict[str, Any]) -> None:
+        groups: Dict[tuple, List[Dict[str, Any]]] = {}
+        for team in teams:
+            groups.setdefault((team['wins'], team['losses']), []).append(team)
+
+        ranked: List[Dict[str, Any]] = []
+        for record in sorted(groups, key=lambda r: (-r[0], r[1])):
+            group = groups[record]
+            h2h_pct = self._head_to_head_pcts(group, head_to_head) if len(group) > 1 else None
+            if h2h_pct is None:
+                ranked.extend(sorted(group, key=fallback_key))
+            else:
+                ranked.extend(sorted(group, key=lambda t: (-h2h_pct[t['id']], *fallback_key(t))))
+        return ranked
+
+    @staticmethod
+    def _head_to_head_pcts(group: List[Dict[str, Any]],
+                           head_to_head: Optional[Dict[Any, Dict[Any, List[int]]]]
+                           ) -> Optional[Dict[Any, float]]:
+        """Win percentage of each team in games against the other teams in ``group``.
+
+        Returns None (skip the head-to-head step) when no ledger is given or any
+        team in the group has not played any of the others.
+        """
+        if not head_to_head:
+            return None
+        ids = [t['id'] for t in group]
+        pcts: Dict[Any, float] = {}
+        for team_id in ids:
+            wins = losses = ties = 0
+            for opp_id in ids:
+                if opp_id == team_id:
+                    continue
+                w, l, t = head_to_head.get(team_id, {}).get(opp_id, (0, 0, 0))
+                wins, losses, ties = wins + w, losses + l, ties + t
+            games = wins + losses + ties
+            if games == 0:
+                return None
+            pcts[team_id] = (wins + 0.5 * ties) / games
+        return pcts
+
+    def _calculate_division_ranks(self, team_standings: Dict[str, Any],
+                                  head_to_head: Optional[Dict[Any, Dict[Any, List[int]]]] = None) -> None:
         """
         Calculate division rankings for teams based on computed performance.
 
@@ -1600,7 +1664,7 @@ class AggregateStage(PipelineStage):
         # Rank teams within each division using performance criteria
         for division_teams in divisions.values():
             # Use the same ranking algorithm as overall rankings
-            ranked_division_teams = self._rank_teams_by_performance(division_teams)
+            ranked_division_teams = self._rank_teams_by_performance(division_teams, head_to_head)
 
             for rank, team in enumerate(ranked_division_teams, 1):
                 team_id = team['id']

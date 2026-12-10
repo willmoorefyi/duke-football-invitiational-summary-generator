@@ -1,7 +1,7 @@
 from typing import List, Optional, Any, Dict
 
 from .base_extractor import BaseExtractor
-from ..models.data_models import Player, InjuryStatus, InjuredStarter, PlayerStatistics, DraftPick
+from ..models.data_models import Player, InjuryStatus, InjuredStarter, PlayerStatistics, DraftPick, RosterEntry
 
 
 class PlayerExtractor(BaseExtractor):
@@ -58,6 +58,20 @@ class PlayerExtractor(BaseExtractor):
             return draft_board
         except Exception as e:
             self.logger.warning(f"Could not build draft board (defaulting to empty): {e}")
+            return []
+
+    def extract_keeper_roster(self) -> List[RosterEntry]:
+        """
+        Current rosters with ESPN acquisition type (DRAFT / ADD / TRADE), feeding the
+        Draft Room keeper forecast. Best-effort: returns [] on any failure.
+        """
+        try:
+            from .draft_extractor import build_roster_entries
+            entries = build_roster_entries(self.espn_client.get_league())
+            self.log_extraction_complete("keeper roster", len(entries))
+            return entries
+        except Exception as e:
+            self.logger.warning(f"Could not build keeper roster (defaulting to empty): {e}")
             return []
 
     def extract(self) -> List[Player]:
