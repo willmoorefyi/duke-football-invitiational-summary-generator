@@ -116,13 +116,15 @@ class TestNewsletterStage:
 
     # --- prompt versioning ------------------------------------------------
 
-    def test_v3_is_default_and_prompts_load(self):
-        assert NewsletterConfig().prompt_version == "v3"
-        system_prompt, task_prompt, prompt_hash = self.stage._load_prompts("v3")
+    def test_v4_is_default_and_prompts_load(self):
+        assert NewsletterConfig().prompt_version == "v4"
+        system_prompt, task_prompt, prompt_hash = self.stage._load_prompts("v4")
         assert system_prompt.strip()
         assert task_prompt.strip()
         # Five sections (since v2); the standings section is its own.
         assert "Standings & divisional analysis" in task_prompt
+        # v4 adds the final-regular-season-week playoff sections.
+        assert "## Playoff Race" in task_prompt and "## Playoff Preview" in task_prompt
         assert len(prompt_hash) == 64
 
     def test_matchup_section_requires_plain_result_line(self):
@@ -591,3 +593,91 @@ class TestNewsletterStage:
             path = self._write_condensed(tmp)
             with pytest.raises(RuntimeError, match="max_tokens"):
                 self.stage.execute(condensed_file=path, output_dir=tmp)
+
+
+# --- Final regular-season week: Playoff Race + Playoff Preview -----------------------
+
+def _playoff_condensed():
+    """Condensed JSON for a final regular-season week: one deciding game, one irrelevant one."""
+    irrelevant = {"home_team": {"name": "Moore's Law", "points_scored": 80.0, "players": []},
+                  "away_team": {"name": "Weak(ly) Showing", "points_scored": 70.0, "players": []},
+                  "winning_team": "Moore's Law"}
+    race = {
+        "playoff_team_count": 6, "bye_count": 2,
+        "teams": [
+            {"team": "Bad JuJu", "final_seed": 1, "final_record": "1-0", "outcome": "seized"},
+            {"team": "Team Team", "final_seed": 7, "final_record": "0-1", "outcome": "blew_it"},
+        ],
+        "deciding_games": [{"winner": "Bad JuJu", "loser": "Team Team", "consequences": []}],
+        "shame_candidates": [{"team": "Team Team", "reasons": ["fell a tier in the final week"]}],
+    }
+    preview = {"quarterfinal_week": 2, "byes": [], "quarterfinals": []}
+    base = _condensed()
+    return _condensed(playoff_race=race, playoff_preview=preview,
+                      matchups=base["matchups"] + [irrelevant])
+
+
+class TestPlayoffNewsletterSections:
+    def setup_method(self):
+        self.stage = NewsletterStage(league_id=380491)
+
+    def test_section_list_switches_only_with_data_and_v4_prompt(self):
+        from src.pipeline.newsletter_stage import PLAYOFF_PREVIEW_SECTIONS
+        _, task_v3, _ = self.stage._load_prompts("v3")
+        _, task_v4, _ = self.stage._load_prompts("v4")
+        assert self.stage._sections_for(_condensed(), task_v4) == SECTIONS
+        assert self.stage._sections_for(_playoff_condensed(), task_v3) == SECTIONS
+        sections = self.stage._sections_for(_playoff_condensed(), task_v4)
+        assert sections == PLAYOFF_PREVIEW_SECTIONS
+        assert [k for k, _ in sections] == ["intro", "playoff_race", "playoff_preview", "awards", "recap"]
+
+    def test_playoff_payloads_are_isolated(self):
+        condensed = _playoff_condensed()
+        race = self.stage._section_payload("playoff_race", condensed)
+        assert set(race) == {"playoff_race", "week", "season", "matchups"}
+        # Only the deciding game, with auction prices stripped (no draft talk).
+        assert [m["winning_team"] for m in race["matchups"]] == ["Bad JuJu"]
+        for side in ("home_team", "away_team"):
+            assert all("auction_price" not in p for p in race["matchups"][0][side]["players"])
+        preview = self.stage._section_payload("playoff_preview", condensed)
+        assert set(preview) == {"playoff_preview", "week", "season"}
+
+    def test_overview_and_recap_get_locked_seeds_only_in_preview_week(self):
+        condensed = _playoff_condensed()
+        for key in ("intro", "recap"):
+            field = self.stage._section_payload(key, condensed)["playoff_field"]
+            assert field["final_regular_season_week"] is True
+            assert field["seeds"] == [{"seed": 1, "team": "Bad JuJu", "record": "1-0", "first_round_bye": True}]
+            assert "playoff_field" not in self.stage._section_payload(key, _condensed())
+        # Non-playoff games are left out of the Overview and Recap game lists.
+        assert len(self.stage._section_payload("intro", condensed)["week_results"]) == 1
+        recap = self.stage._section_payload("recap", condensed)
+        assert [r["winning_team"] for r in recap["week_results"]] == ["Bad JuJu"]
+        assert recap["week_score_summary"]["low_score"]["team"] == "Weak(ly) Showing"
+
+    @patch("src.pipeline.newsletter_stage.boto3")
+    def test_preview_week_generates_six_sections_in_order(self, mock_boto3):
+        def converse(**kwargs):
+            user_text = kwargs["messages"][0]["content"][0]["text"]
+            for marker, label in (("(the matchup summaries)", "MATCHUPS"), ("(the awards)", "AWARDS"),
+                                  ("(the Playoff Race", "RACE"), ("(the Playoff Preview", "PREVIEW"),
+                                  ("(the final recap)", "RECAP")):
+                if marker in user_text:
+                    return _converse_response(f"<div>{label}</div>")
+            return _converse_response("SUBJECT: Seeds Are Set\n<div>INTRO</div>")
+
+        bedrock = MagicMock()
+        bedrock.converse.side_effect = converse
+        mock_boto3.Session.return_value.client.return_value = bedrock
+        self.stage.config = Config(pipeline=PipelineConfig(
+            aws=AWSConfig(region="us-east-1", dynamodb_table="t"),
+            newsletter=NewsletterConfig(prompt_version="v4", max_tokens=4000),
+        ))
+        with tempfile.TemporaryDirectory() as tmp:
+            gen = self.stage._generate(_playoff_condensed(), "v4", tmp)
+        assert bedrock.converse.call_count == 5
+        markers = ("INTRO", "RACE", "PREVIEW", "AWARDS", "RECAP")
+        order = [gen["html"].index(m) for m in markers]
+        assert order == sorted(order)
+        assert "STANDINGS" not in gen["html"] and "MATCHUPS" not in gen["html"]
+        assert gen["sections"] == ["intro", "playoff_race", "playoff_preview", "awards", "recap"]

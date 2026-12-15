@@ -103,6 +103,10 @@ class TemplatedFantasyHTMLGenerator:
                     template_vars.get('matchups_sorted', []),
                     playoff_context['championship_bracket']
                 )
+        elif self._is_playoff_preview_week(json_data):
+            # Final regular-season week: seeds are locked, show the bracket ahead of the QFs
+            template_vars['playoff_context'] = self._get_playoff_context(json_data)
+            template_vars['playoff_preview'] = True
 
         # Select template based on playoff status
         template_name = 'playoff_main.html' if is_playoff_week else 'main.html'
@@ -140,6 +144,23 @@ class TemplatedFantasyHTMLGenerator:
             week = data.get('week', 0)
 
         return week > 14
+
+    def _is_playoff_preview_week(self, data: Dict[str, Any]) -> bool:
+        """True for the final regular-season week once the playoff seeds are known.
+
+        Uses the aggregate stage's ``is_preview_week`` flag, falling back to
+        ``week == regular_season_weeks`` for enhanced JSON built before the flag existed.
+        """
+        playoff_context = data.get('season_context', {}).get('playoff_context') or {}
+        if not playoff_context or playoff_context.get('is_playoff_week'):
+            return False
+        playoff_teams = (playoff_context.get('bracket_structure') or {}).get('playoff_teams') or []
+        if len(playoff_teams) < playoff_context.get('playoff_team_count', 6):
+            return False
+        if 'is_preview_week' in playoff_context:
+            return bool(playoff_context['is_preview_week'])
+        week = data.get('current_week', {}).get('week', data.get('week'))
+        return week is not None and week == playoff_context.get('regular_season_weeks')
 
     def _get_playoff_context(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """

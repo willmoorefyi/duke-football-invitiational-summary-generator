@@ -22,7 +22,9 @@ from .week_guard import ensure_week_played
 #   keeper_roster (~30 KB) - current rosters for the Draft Room keeper forecast; the
 #   aggregate stage lifts it out of current_week so it is top-level here. Only the
 #   latest enhanced JSON is ever read for it.
-UNSTORED_FIELDS = ('league_history', 'keeper_roster')
+#   playoff_race (~10 KB, final regular-season week only) - newsletter input that is
+#   copied into the condensed JSON in the same run; nothing reads it from DynamoDB.
+UNSTORED_FIELDS = ('league_history', 'keeper_roster', 'playoff_race')
 
 
 def strip_unstored_fields(data: Dict[str, Any]) -> Dict[str, Any]:

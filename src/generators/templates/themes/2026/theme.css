@@ -540,3 +540,23 @@
         font-size: 16px;
     }
 }
+
+/* Playoff preview (final regular-season week) */
+.playoff-preview-byes {
+    margin: 0 0 12px;
+    color: var(--ink-muted);
+    line-height: 1.6;
+}
+.playoff-preview-byes strong {
+    color: var(--ink);
+    margin-left: 6px;
+}
+
+/* Bracket inside a report section: scale with the width (no letterboxing from the
+   base min-height); phones still scroll horizontally via the base min-width. */
+.report-section .bracket-svg-container {
+    margin: 8px 0 0;
+}
+.report-section .bracket-svg {
+    min-height: 0;
+}
