@@ -563,6 +563,8 @@ class AggregateStage(PipelineStage):
 
         return {
             'is_playoff_week': is_playoff_week,
+            # Final regular-season week: seeds are locked, so the report shows a playoff preview
+            'is_preview_week': week == regular_season_weeks,
             'playoff_week_number': playoff_week_number,
             'regular_season_weeks': regular_season_weeks,
             'playoff_team_count': playoff_team_count,
@@ -790,9 +792,12 @@ class AggregateStage(PipelineStage):
         # Collect matchup results from ALL playoff weeks (historical + current)
         matchup_results = self._collect_playoff_matchup_results(all_weeks_data, regular_season_weeks)
 
-        # Add current week matchups
+        # Add current week matchups -- only once the playoffs have started. In the
+        # final regular-season week (the playoff preview) a regular-season game
+        # between, say, seeds 3 and 6 would otherwise fill in a quarterfinal result.
         current_week = current_data.get('week', 1)
-        for m in current_data.get('matchups', []):
+        current_matchups = current_data.get('matchups', []) if current_week > regular_season_weeks else []
+        for m in current_matchups:
             home = m.get('home_team', {})
             away = m.get('away_team', {})
             key = tuple(sorted([home.get('standing', 0), away.get('standing', 0)]))
@@ -965,6 +970,321 @@ class AggregateStage(PipelineStage):
 
         return slot
 
+    @staticmethod
+    def _playoff_tier(rank: Any, playoff_team_count: int, bye_count: int) -> str:
+        """'bye', 'playoffs' or 'out' for an overall rank (= playoff seed)."""
+        if not isinstance(rank, int) or rank <= 0:
+            return 'out'
+        if rank <= bye_count:
+            return 'bye'
+        return 'playoffs' if rank <= playoff_team_count else 'out'
+
+    @staticmethod
+    def _playoff_race_summary(name: Any, seed_before: Any, record_before: str, tier_before: str,
+                              seed_after: Any, record_after: str, tier_after: str,
+                              hunt_playoffs: bool, hunt_bye: bool, result: Dict[str, Any]) -> str:
+        """One plain-English sentence on a team's final week, for the newsletter to quote.
+
+        Spelled out in code because the model misread the tier/outcome fields (calling a
+        team that chased the last playoff spot a bye contender, and a team that climbed
+        from #2 to #1 one that "held" #1).
+        """
+        tier_words = {'bye': 'a first-round bye', 'playoffs': 'a playoff spot without a bye',
+                      'out': 'no playoff spot'}
+        if tier_before == 'bye':
+            stakes = 'holding a first-round bye'
+        elif tier_before == 'playoffs':
+            stakes = ('holding a playoff spot and one win from a bye' if hunt_bye
+                      else 'holding a playoff spot')
+        elif hunt_playoffs:
+            stakes = 'one win from the last playoff spot'
+        else:
+            stakes = 'already out of the playoff race'
+        verb = {'W': 'beat', 'L': 'lost to', 'T': 'tied'}.get(result.get('result'), 'played')
+        game = (f"{verb} {result.get('opponent')} {float(result.get('team_score') or 0):.1f}-"
+                f"{float(result.get('opponent_score') or 0):.1f}" if result else 'did not play')
+        if seed_before == seed_after:
+            movement = f"stayed at #{seed_after}"
+        else:
+            movement = f"{'rose' if (seed_after or 99) < (seed_before or 99) else 'fell'} from #{seed_before} to #{seed_after}"
+        if tier_after == tier_before == 'out':
+            ending = 'missed the playoffs'
+        elif tier_after == tier_before:
+            ending = f"kept {tier_words[tier_after]}"
+        elif tier_words[tier_after] == 'no playoff spot':
+            ending = 'missed the playoffs'
+        else:
+            ending = f"{'earned' if tier_after == 'bye' or tier_before == 'out' else 'dropped to'} {tier_words[tier_after]}"
+        return (f"{name} entered the final week at #{seed_before} ({record_before}), {stakes}; "
+                f"{game}; {movement} ({record_after}) and {ending}.")
+
+    def _calculate_playoff_race(self, all_weeks_data: List[Dict[str, Any]],
+                                team_standings: Dict[Any, Dict[str, Any]],
+                                regular_season_weeks: int,
+                                playoff_team_count: int = 6) -> Optional[Dict[str, Any]]:
+        """
+        Summarize how the final regular-season week decided the playoff field.
+
+        Compares the standings entering the final week (recomputed from every earlier
+        week with the same ranking rules, so they are the seeds teams held going in)
+        with the final standings. Everything is pre-computed so the newsletter never has
+        to work out seeds, tiers or stakes itself.
+
+        "In the hunt" means within one win of the line (the 6th seed's wins for a
+        playoff spot, the 2nd seed's for a bye) entering the week, i.e. the final game
+        could still matter. It ignores tiebreak math, so a team may be listed as in the
+        hunt even if a tiebreaker had already settled its fate.
+
+        Returns None unless the current week is the final regular-season week.
+        """
+        if not all_weeks_data:
+            return None
+        current = all_weeks_data[-1]
+        week = current.get('week') or 0
+        if week != regular_season_weeks:
+            return None
+        prior = [w for w in all_weeks_data[:-1] if 0 < w.get('week', 0) < week]
+        if not prior:
+            return None
+        # Label teams with their latest names (a team renamed mid-season must not split
+        # in two): standings take team metadata from the last week passed in.
+        prior = prior[:-1] + [{**prior[-1], 'divisions': current.get('divisions', [])}]
+        before = self._calculate_team_standings(prior, week - 1, regular_season_weeks)
+
+        bye_count = 2 if playoff_team_count == 6 else 0
+        tier_level = {'out': 0, 'playoffs': 1, 'bye': 2}
+
+        def by_rank(standings: Dict[Any, Dict[str, Any]], rank: int) -> Optional[Dict[str, Any]]:
+            return next((t for t in standings.values() if t.get('overall_rank') == rank), None)
+
+        def record(t: Dict[str, Any]) -> str:
+            ties = t.get('ties', 0)
+            return f"{t.get('wins', 0)}-{t.get('losses', 0)}" + (f"-{ties}" if ties else "")
+
+        cut = by_rank(before, playoff_team_count)
+        bye_cut = by_rank(before, bye_count) if bye_count else None
+        cut_wins = cut.get('wins', 0) if cut else 0
+        bye_cut_wins = bye_cut.get('wins', 0) if bye_cut else None
+
+        # This week's result per team id
+        results: Dict[Any, Dict[str, Any]] = {}
+        for m in current.get('matchups', []):
+            home, away = m.get('home_team', {}), m.get('away_team', {})
+            hs, as_ = m.get('home_score', 0) or 0, m.get('away_score', 0) or 0
+            for team, opp, ts, os_ in ((home, away, hs, as_), (away, home, as_, hs)):
+                results[team.get('id')] = {
+                    'opponent': opp.get('name'),
+                    'opponent_id': opp.get('id'),
+                    'result': 'W' if ts > os_ else ('L' if ts < os_ else 'T'),
+                    'team_score': round(float(ts), 2),
+                    'opponent_score': round(float(os_), 2),
+                }
+
+        teams = []
+        for team_id, after in team_standings.items():
+            prev = before.get(team_id)
+            if not prev:
+                continue
+            seed_before, seed_after = prev.get('overall_rank'), after.get('overall_rank')
+            tier_before = self._playoff_tier(seed_before, playoff_team_count, bye_count)
+            tier_after = self._playoff_tier(seed_after, playoff_team_count, bye_count)
+            wins_before = prev.get('wins', 0)
+            hunt_playoffs = tier_before != 'out' or wins_before >= cut_wins - 1
+            hunt_bye = bye_cut_wins is not None and (tier_before == 'bye' or wins_before >= bye_cut_wins - 1)
+            res = results.get(team_id, {})
+            change = tier_level[tier_after] - tier_level[tier_before]
+            if change > 0:
+                outcome = 'seized'          # moved up a tier (into the playoffs / onto a bye)
+            elif change < 0:
+                outcome = 'blew_it'         # fell a tier (out of the playoffs / off a bye)
+            elif tier_after == 'out' and hunt_playoffs:
+                outcome = 'won_but_not_enough' if res.get('result') == 'W' else 'missed_chance'
+            elif tier_after == 'out':
+                outcome = 'already_eliminated'
+            elif res.get('result') == 'L':
+                outcome = 'backed_in'       # lost the final game and kept its tier anyway
+            else:
+                outcome = 'held'
+            teams.append({
+                'team_id': team_id,
+                'team': after.get('name'),
+                'summary': self._playoff_race_summary(
+                    after.get('name'), seed_before, record(prev), tier_before, seed_after,
+                    record(after), tier_after, hunt_playoffs, hunt_bye, res),
+                'division': after.get('division'),
+                'seed_entering_week': seed_before,
+                'record_entering_week': record(prev),
+                'tier_entering_week': tier_before,
+                'final_seed': seed_after,
+                'final_record': record(after),
+                'final_tier': tier_after,
+                'seed_change': (seed_before - seed_after) if isinstance(seed_before, int) and isinstance(seed_after, int) else None,
+                'in_the_hunt_for_playoffs': hunt_playoffs,
+                'in_the_hunt_for_bye': hunt_bye,
+                'outcome': outcome,
+                'final_week_result': {k: v for k, v in res.items() if k != 'opponent_id'},
+            })
+        teams.sort(key=lambda t: t['final_seed'] or 999)
+        by_id = {t['team_id']: t for t in teams}
+
+        # Games that touched the race: a team changed tier, or a team in the hunt played.
+        deciding_games = []
+        for m in current.get('matchups', []):
+            hid, aid = m.get('home_team', {}).get('id'), m.get('away_team', {}).get('id')
+            h, a = by_id.get(hid), by_id.get(aid)
+            if not h or not a:
+                continue
+            relevant = (h['outcome'] in ('seized', 'blew_it') or a['outcome'] in ('seized', 'blew_it')
+                        or h['in_the_hunt_for_playoffs'] or a['in_the_hunt_for_playoffs'])
+            if not relevant:
+                continue
+            winner, loser = (h, a) if h['final_week_result'].get('result') == 'W' else (a, h)
+            consequences = []
+            for t in (winner, loser):
+                if t['seed_entering_week'] != t['final_seed']:
+                    consequences.append(f"{t['team']} went from the #{t['seed_entering_week']} seed to #{t['final_seed']}")
+                else:
+                    consequences.append(f"{t['team']} stayed at #{t['final_seed']}")
+                if t['outcome'] == 'seized':
+                    consequences.append(f"{t['team']} moved up to {'a first-round bye' if t['final_tier'] == 'bye' else 'a playoff spot'}")
+                elif t['outcome'] == 'blew_it':
+                    consequences.append(f"{t['team']} fell to {'no bye' if t['final_tier'] == 'playoffs' else 'out of the playoffs'}")
+            deciding_games.append({
+                'winner': winner['team'],
+                'loser': loser['team'],
+                'winner_score': winner['final_week_result'].get('team_score'),
+                'loser_score': loser['final_week_result'].get('team_score'),
+                'consequences': consequences,
+            })
+
+        # Teams that ended up below the line or fell a tier, plus the league basement.
+        lowest = min(teams, key=lambda t: t['final_week_result'].get('team_score', 1e9)) if teams else None
+        shame_candidates = []
+        for t in teams:
+            reasons = []
+            if t['outcome'] == 'blew_it':
+                reasons.append('fell a tier in the final week')
+            if t['outcome'] == 'missed_chance':
+                reasons.append('was within a win of the playoffs and lost the final game')
+            if t['final_seed'] == len(teams):
+                reasons.append('finished last in the league')
+            if lowest and t['team_id'] == lowest['team_id']:
+                reasons.append('lowest score of the final week')
+            if reasons:
+                shame_candidates.append({'team': t['team'], 'final_seed': t['final_seed'],
+                                         'final_record': t['final_record'], 'reasons': reasons})
+
+        for t in teams:
+            t.pop('team_id', None)
+        return {
+            'final_regular_season_week': week,
+            'playoff_team_count': playoff_team_count,
+            'bye_count': bye_count,
+            'playoff_line_entering_week': {'seed': playoff_team_count, 'team': cut.get('name') if cut else None,
+                                           'record': record(cut) if cut else None},
+            'bye_line_entering_week': ({'seed': bye_count, 'team': bye_cut.get('name'), 'record': record(bye_cut)}
+                                       if bye_cut else None),
+            'teams': teams,
+            'deciding_games': deciding_games,
+            'shame_candidates': shame_candidates,
+        }
+
+    @staticmethod
+    def _build_playoff_preview(playoff_context: Dict[str, Any],
+                               team_standings: List[Dict[str, Any]],
+                               team_week_by_week: Dict[str, List[Dict[str, Any]]],
+                               standings_insights: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Pre-computed quarterfinal preview for the final regular-season week's newsletter:
+        each bye and quarterfinal team's season profile, recent form and season series.
+        Returns None outside the preview week or when the seeds are incomplete.
+        """
+        if not playoff_context.get('is_preview_week'):
+            return None
+        bracket = playoff_context.get('bracket_structure') or {}
+        rounds = bracket.get('rounds') or {}
+        qfs = rounds.get('quarterfinals') or []
+        sfs = rounds.get('semifinals') or []
+        if len(bracket.get('playoff_teams') or []) < playoff_context.get('playoff_team_count', 6) or not qfs:
+            return None
+
+        standings_by_name = {t.get('name'): t for t in team_standings}
+        leaders = (standings_insights.get('season_top_scorers') or {}).get('team_leaders') or {}
+        rsw = playoff_context.get('regular_season_weeks', 14)
+
+        def profile(team: Dict[str, Any]) -> Dict[str, Any]:
+            name = team.get('name')
+            st = standings_by_name.get(name, {})
+            games = [g for g in team_week_by_week.get(name, []) if (g.get('week') or 0) <= rsw]
+            scores = [g.get('team_score') for g in games if g.get('team_score') is not None]
+            last_three = games[-3:]
+            out = {
+                'seed': team.get('seed'),
+                'team': name,
+                'record': f"{st.get('wins', team.get('wins'))}-{st.get('losses', team.get('losses'))}",
+                'points_for': round(float(st['points_for']), 1) if st.get('points_for') is not None else None,
+                'points_against': round(float(st['points_against']), 1) if st.get('points_against') is not None else None,
+                'points_per_game': round(sum(scores) / len(scores), 1) if scores else None,
+                'season_high': max(scores) if scores else None,
+                'season_low': min(scores) if scores else None,
+                'last_three_weeks': [
+                    {'week': g.get('week'), 'opponent': g.get('opponent_name'), 'result': g.get('result'),
+                     'team_score': g.get('team_score'), 'opponent_score': g.get('opponent_score')}
+                    for g in last_three
+                ],
+                'last_three_record': (f"{sum(g.get('result') == 'W' for g in last_three)}-"
+                                      f"{sum(g.get('result') == 'L' for g in last_three)}"),
+            }
+            if name in leaders:
+                out['top_scorer'] = {'player': leaders[name].get('player_name'), 'season_points': leaders[name].get('points')}
+            return out
+
+        def series(a: str, b: str) -> List[Dict[str, Any]]:
+            return [
+                {'week': g.get('week'), 'winner': a if g.get('result') == 'W' else (b if g.get('result') == 'L' else None),
+                 'score': f"{a} {g.get('team_score')} - {b} {g.get('opponent_score')}"}
+                for g in team_week_by_week.get(a, []) if g.get('opponent_name') == b and (g.get('week') or 0) <= rsw
+            ]
+
+        # SF slot i: bye team (team1) waits for the winner of QF i (see _build_bracket_structure).
+        quarterfinals = []
+        for i, qf in enumerate(qfs):
+            t1, t2 = qf.get('team1') or {}, qf.get('team2') or {}
+            games = series(t1.get('name'), t2.get('name'))
+            higher_wins = sum(g['winner'] == t1.get('name') for g in games)
+            lower_wins = sum(g['winner'] == t2.get('name') for g in games)
+            waiting = (sfs[i].get('team1') if i < len(sfs) else None) or {}
+            quarterfinals.append({
+                'week': rsw + 1,
+                'higher_seed': profile(t1),
+                'lower_seed': profile(t2),
+                'season_series': games,
+                'season_series_summary': (f"{t1.get('name')} {higher_wins}-{lower_wins}" if games
+                                          else "did not play each other this season"),
+                'winner_faces_in_semifinal': {'seed': waiting.get('seed'), 'team': waiting.get('name')} if waiting.get('name') else None,
+            })
+
+        byes = []
+        for i, sf in enumerate(sfs):
+            bye_team = sf.get('team1') or {}
+            if not bye_team.get('name'):
+                continue
+            qf = qfs[i] if i < len(qfs) else {}
+            byes.append({
+                **profile(bye_team),
+                'awaits_winner_of': (f"#{(qf.get('team1') or {}).get('seed')} {(qf.get('team1') or {}).get('name')} vs "
+                                     f"#{(qf.get('team2') or {}).get('seed')} {(qf.get('team2') or {}).get('name')}"),
+            })
+        byes.sort(key=lambda t: t.get('seed') or 99)
+
+        return {
+            'quarterfinal_week': rsw + 1,
+            'semifinal_week': rsw + 2,
+            'championship_week': rsw + 3,
+            'byes': byes,
+            'quarterfinals': quarterfinals,
+        }
+
     def _create_enhanced_data(self, current_data: Dict[str, Any], dynamodb_record_id: Optional[str], historical_data: List[Dict[str, Any]], is_latest_week: bool, league_history: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Create enhanced data structure with season context from current and historical week data.
@@ -1036,6 +1356,19 @@ class AggregateStage(PipelineStage):
                 draft_board, player_season_rollup, position_stats, all_weeks_data
             )
 
+            # Final regular-season week only: how the last games moved the playoff seeds
+            # (feeds the newsletter's Playoff Race section). None in every other week.
+            playoff_race = None
+            if playoff_context.get('is_preview_week'):
+                try:
+                    playoff_race = self._calculate_playoff_race(
+                        all_weeks_data, team_standings, regular_season_weeks,
+                        league_settings.get('playoff_team_count', 6),
+                    )
+                except Exception as e:
+                    # Optional newsletter input: never fail the aggregate stage over it.
+                    self.logger.warning(f"Could not calculate playoff race: {e}")
+
             # Create enhanced structure
             # Lift the keeper roster out of current_week so the upload stage's top-level
             # UNSTORED_FIELDS strip keeps it out of the 400 KB weekly DynamoDB item.
@@ -1071,6 +1404,10 @@ class AggregateStage(PipelineStage):
                 },
                 "league_history": league_history,
                 "keeper_roster": current_data.get('keeper_roster', []),
+                # Final regular-season week only (else None). Top-level so the upload
+                # stage's UNSTORED_FIELDS keeps it out of the 400 KB weekly item; the
+                # newsletter reads it from the condensed JSON built in the same run.
+                "playoff_race": playoff_race,
                 "metadata": {
                     "aggregation_timestamp": datetime.now().isoformat(),
                     "dynamodb_record_id": dynamodb_record_id,
@@ -1328,6 +1665,21 @@ class AggregateStage(PipelineStage):
                 "standings_insights": season_context.get("standings_insights", {}),
                 "team_week_by_week": season_context.get("team_week_by_week", {}),
             }
+
+            # Final regular-season week only: the race that set the seeds, and a preview
+            # of the quarterfinals (newsletter Playoff Race / Playoff Preview sections).
+            playoff_race = enhanced_data.get("playoff_race")
+            if playoff_race:
+                condensed_data["playoff_race"] = playoff_race
+            standings_raw = season_context.get("team_standings", {})
+            playoff_preview = self._build_playoff_preview(
+                season_context.get("playoff_context") or {},
+                list(standings_raw.values()) if isinstance(standings_raw, dict) else list(standings_raw),
+                season_context.get("team_week_by_week", {}),
+                season_context.get("standings_insights", {}),
+            )
+            if playoff_preview:
+                condensed_data["playoff_preview"] = playoff_preview
 
             return condensed_data
 

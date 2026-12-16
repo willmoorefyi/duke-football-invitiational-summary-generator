@@ -7,6 +7,7 @@
     <style>
         {% include 'styles.css' %}
         {% include 'theme.css' %}
+        {% if playoff_preview %}{% include 'playoff_styles.css' %}{% endif %}
     </style>
     <script>
         // Team lightbox data for JavaScript
@@ -21,6 +22,24 @@
         {% include 'header.html' %}
 
         {# This week's content leads; season-long tables are folded away below. #}
+        {% if playoff_preview %}
+        {# Final regular-season week: seeds are locked, so preview the bracket. #}
+        {% set bracket = playoff_context.bracket_structure %}
+        <details class="report-section" id="playoff-picture" open>
+            <summary><h1>Playoff Picture</h1><span class="summary-hint">Seeds, byes and the quarterfinal bracket</span></summary>
+            {% if bracket.bye_teams %}
+            <p class="playoff-preview-byes">
+                Seeds are set &mdash; the quarterfinals start in Week {{ week + 1 }}.
+                <strong>First-round byes:</strong>
+                {% for t in bracket.bye_teams if t %}#{{ t.seed }} {{ t.name }} ({{ t.wins }}-{{ t.losses }}){% if not loop.last %} and {% endif %}{% endfor %}.
+                <strong>Quarterfinals:</strong>
+                {% for qf in bracket.rounds.quarterfinals %}#{{ qf.team1.seed }} {{ qf.team1.name }} vs #{{ qf.team2.seed }} {{ qf.team2.name }}{% if not loop.last %}; {% endif %}{% endfor %}.
+            </p>
+            {% endif %}
+            {% include 'playoff_bracket_svg.html' %}
+        </details>
+        {% endif %}
+
         <details class="report-section" id="week-results" open>
             <summary><h1>Week {{ week }} Results</h1></summary>
             {% include 'week_scoreboard.html' %}

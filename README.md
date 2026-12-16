@@ -18,7 +18,8 @@ This Python application extracts comprehensive fantasy football data from ESPN l
 - **Roast Newsletter Generation**: Produce the weekly humorous recap email with Amazon Bedrock, grounded entirely in the condensed report data
   - **Bedrock-Powered**: Uses a configurable Bedrock model (default Mistral Large 3) via the Converse API
   - **Multi-Section Generation**: Writes intro/summary, matchups, awards, and final recap in separate calls, then assembles one Gmail-pasteable HTML email
-  - **Versioned Prompts**: Personality/roast contract and task instructions live in `prompts/newsletter/` and are versioned (`v1`)
+  - **Versioned Prompts**: Personality/roast contract and task instructions live in `prompts/newsletter/` and are versioned (`v1`–`v4`; `v4` is the default)
+  - **Playoff Preview Edition**: In the final regular-season week the newsletter covers only what matters for the playoffs: Overview → Playoff Race (the games that decided the seeds, who seized a spot, who blew it, and a hall of shame) → Playoff Preview (byes and quarterfinal matchups) → Awards → Recap. It has no game-by-game recap of other games and no draft analysis
   - **Grounded**: Every score, player, and standing traces to the supplied condensed JSON — no invented stats
   - **Audit Trail**: Records model, prompt version + content hash, token counts, and subject line per edition in DynamoDB
   - **Automatic**: Runs by default at the end of `pipeline run` (opt out with `--no-newsletter`); a failure is logged but never fails the pipeline
@@ -44,6 +45,7 @@ This Python application extracts comprehensive fantasy football data from ESPN l
 - **Cloud Integration**: DynamoDB for persistence, S3 for hosting, CloudFront for distribution
 - **Season Analytics**: Multi-week historical data aggregation, standings progression, matchup statistics, and performance trends
 - **Division Strength Analysis**: Inter-division performance rankings with visual team representation and sortable metrics
+- **Playoff Reports**: Weeks after the regular season switch to a playoff page with a seeded bracket (quarterfinals → semifinals → championship), championship-bracket box scores and a consolation ladder for seeds 7–12. Seeds come from ESPN (`playoffSeed`). The final regular-season week's report adds a **Playoff Picture** preview of the seeded bracket and first-round byes. 2026+ pages use the 2026 theme (collapsible sections, TBD placeholders, full team names); earlier seasons keep last year's layout
 - **Position Power Rankings**: Visual heatmap showing team strength by NFL position (QB, RB, WR, TE, K, D/ST) with blue-to-red coloring
 - **Multi-Week Data Processing**: Automatic historical data fetching from DynamoDB for comprehensive season context
 - **Weekly Statistics**: Individual week statistics tracking with cumulative season analysis

@@ -55,6 +55,21 @@ SECTIONS: List[Tuple[str, str]] = [
     ("recap", "Section 5 (the final recap)"),
 ]
 
+# Final regular-season week (seeds just locked): only what matters for the playoffs.
+# The game-by-game Matchup summaries and the season-long Standings section (with its draft
+# analysis) are dropped; the Playoff Race covers the playoff-impacting games in full and
+# leads into the quarterfinal preview. Used only when the condensed JSON carries the
+# pre-computed "playoff_race"/"playoff_preview" data AND the task prompt has instructions
+# for them (v4+), so older prompts keep the five regular sections.
+PLAYOFF_PREVIEW_SECTIONS: List[Tuple[str, str]] = [
+    SECTIONS[0],
+    ("playoff_race", "Section 2 (the Playoff Race: the final regular-season games that decided the playoff field)"),
+    ("playoff_preview", "Section 3 (the Playoff Preview: byes and quarterfinal previews)"),
+    ("awards", "Section 4 (the awards)"),
+    ("recap", "Section 5 (the final recap)"),
+]
+PLAYOFF_PROMPT_MARKER = "## Playoff Race"
+
 # Awards that name a single player (annotated with lineup status for the Awards section).
 PLAYER_AWARD_KEYS = ("mvp", "mwp", "mup", "mdp")
 # Awards judged on lineup decisions (annotated with that team's lineup_review).
@@ -164,7 +179,7 @@ class NewsletterStage(PipelineStage):
             subject=gen["subject"],
             input_tokens=gen["input_tokens"],
             output_tokens=gen["output_tokens"],
-            sections=[key for key, _ in SECTIONS],
+            sections=gen.get("sections") or [key for key, _ in SECTIONS],
         )
 
         metadata = {
@@ -242,7 +257,8 @@ class NewsletterStage(PipelineStage):
         subject: Optional[str] = None
         fragments: Dict[str, str] = {}
         total_in = total_out = 0
-        for key, description in SECTIONS:
+        sections = self._sections_for(condensed, task_prompt)
+        for key, description in sections:
             directive = self._section_directive(key, description, week, season)
             payload_json = json.dumps(self._section_payload(key, condensed), default=str)
             user = f"{directive}\n\n{task_prompt}\n\n--- DATA (JSON) ---\n{payload_json}"
@@ -262,7 +278,7 @@ class NewsletterStage(PipelineStage):
             fragments[key] = fragment
             self.logger.info(f"Section '{key}' generated ({len(fragment)} chars, stop={stop_reason})")
 
-        html = self._assemble(condensed["league_name"], week, season, fragments)
+        html = self._assemble(condensed["league_name"], week, season, fragments, sections)
         html = self._normalize_html(html)
         output_file.write_text(html)
         self.logger.info(f"Assembled newsletter written to {output_file}")
@@ -276,7 +292,16 @@ class NewsletterStage(PipelineStage):
             "season": season,
             "output_file": output_file,
             "prompt_hash": prompt_hash,
+            "sections": [key for key, _ in sections],
         }
+
+    @staticmethod
+    def _sections_for(condensed: Dict[str, Any], task_prompt: str) -> List[Tuple[str, str]]:
+        """Section list for this edition: the playoff-preview layout on the final
+        regular-season week (when the data and the prompt support it), else SECTIONS."""
+        if (condensed.get("playoff_race") or condensed.get("playoff_preview")) and PLAYOFF_PROMPT_MARKER in task_prompt:
+            return PLAYOFF_PREVIEW_SECTIONS
+        return SECTIONS
 
     def _upload(self, html: str, season: Any, week: Any) -> Dict[str, Any]:
         """
@@ -377,12 +402,18 @@ class NewsletterStage(PipelineStage):
             if standings:
                 payload["standings_framing"] = {"division_leaders": self._division_leaders(standings)}
             matchups = condensed.get("matchups", [])
+            if condensed.get("playoff_race"):
+                # Final regular-season week: the storylines are the playoff-impacting games.
+                matchups = self._playoff_relevant_matchups(condensed)
             results = self._week_storylines(matchups, standings or [])
             if results:
                 payload["week_results"] = results
             highlights = self._week_highlights(matchups, standings or [])
             if highlights:
                 payload["week_highlights"] = highlights
+            field = self._playoff_field(condensed)
+            if field:
+                payload["playoff_field"] = field
             return payload
 
         if key == "matchups":
@@ -416,6 +447,21 @@ class NewsletterStage(PipelineStage):
                 "standings_insights", "team_week_by_week",
             )
 
+        if key == "playoff_race":
+            # How the final regular-season week moved the seeds (pre-computed tiers,
+            # outcomes, deciding games, shame candidates), plus full box-score detail for
+            # ONLY the playoff-impacting games -- this section replaces the Matchup
+            # summaries in the preview week. Auction prices are stripped: no draft talk.
+            payload = pick("playoff_race", "week", "season")
+            games = self._playoff_relevant_matchups(condensed)
+            if games:
+                payload["matchups"] = [self._without_auction_prices(m) for m in self._matchups_with_swaps(games)]
+            return payload
+
+        if key == "playoff_preview":
+            # Byes + quarterfinal profiles, season series and semifinal paths.
+            return pick("playoff_preview", "week", "season")
+
         if key == "recap":
             # Closes the week: standings, award highlights, and a MINIMAL current-week
             # results slice (winners + final scores), not the full matchup detail.
@@ -427,10 +473,61 @@ class NewsletterStage(PipelineStage):
                 summary = self._week_score_summary(results)
                 if summary:
                     payload["week_score_summary"] = summary
+                if condensed.get("playoff_race"):
+                    # Final regular-season week: league-wide score summary stays, but only
+                    # the playoff-impacting games are recapped.
+                    payload["week_results"] = self._minimal_week_results(
+                        self._playoff_relevant_matchups(condensed))
+            field = self._playoff_field(condensed)
+            if field:
+                payload["playoff_field"] = field
             return payload
 
         # Unknown section: send nothing rather than the whole blob.
         return {}
+
+    @staticmethod
+    def _playoff_relevant_matchups(condensed: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """The current-week matchups listed in ``playoff_race.deciding_games``."""
+        race = condensed.get("playoff_race") or {}
+        pairs = {frozenset((g.get("winner"), g.get("loser"))) for g in race.get("deciding_games", [])}
+
+        def name(team: Any) -> Any:
+            return team.get("name") if isinstance(team, dict) else team
+
+        return [m for m in condensed.get("matchups", [])
+                if frozenset((name(m.get("home_team")), name(m.get("away_team")))) in pairs]
+
+    @staticmethod
+    def _without_auction_prices(matchup: Dict[str, Any]) -> Dict[str, Any]:
+        """Copy of a matchup with each player's ``auction_price`` removed."""
+        out = dict(matchup)
+        for side in ("home_team", "away_team"):
+            team = out.get(side)
+            if isinstance(team, dict) and team.get("players"):
+                out[side] = {**team, "players": [{k: v for k, v in p.items() if k != "auction_price"}
+                                                 for p in team["players"]]}
+        return out
+
+    @staticmethod
+    def _playoff_field(condensed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Final regular-season week only: the locked seeds, so the Overview and Recap
+        can frame the week as the end of the regular season without guessing seeds."""
+        race = condensed.get("playoff_race")
+        if not race:
+            return None
+        count = race.get("playoff_team_count", 6)
+        byes = race.get("bye_count", 0)
+        seeds = [
+            {"seed": t.get("final_seed"), "team": t.get("team"), "record": t.get("final_record"),
+             "first_round_bye": (t.get("final_seed") or 99) <= byes}
+            for t in race.get("teams", []) if (t.get("final_seed") or 99) <= count
+        ]
+        return {
+            "final_regular_season_week": True,
+            "quarterfinals_start_week": (condensed.get("playoff_preview") or {}).get("quarterfinal_week"),
+            "seeds": sorted(seeds, key=lambda t: t["seed"]),
+        }
 
     @staticmethod
     def _division_leaders(team_standings: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -820,10 +917,12 @@ class NewsletterStage(PipelineStage):
         )
         return html
 
-    def _assemble(self, league_name: str, week: Any, season: Any, fragments: Dict[str, str]) -> str:
+    def _assemble(self, league_name: str, week: Any, season: Any, fragments: Dict[str, str],
+                  sections: Optional[List[Tuple[str, str]]] = None) -> str:
         """Concatenate section fragments into a single Gmail-pasteable HTML document."""
         preamble = self._preamble(season, week)
-        body = "\n".join(fragments[key] for key, _ in SECTIONS if key in fragments)
+        order = sections or SECTIONS
+        body = "\n".join(fragments[key] for key, _ in order if key in fragments)
         return (
             "<!DOCTYPE html>\n"
             '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
