@@ -70,6 +70,21 @@ PLAYOFF_PREVIEW_SECTIONS: List[Tuple[str, str]] = [
 ]
 PLAYOFF_PROMPT_MARKER = "## Playoff Race"
 
+# Playoff weeks (quarterfinals onward): the bracket is the story. The championship-bracket
+# games get the full treatment, the consolation games a short blurb each, and the season-long
+# Standings section is replaced by a preview of the next round. Used only when the condensed
+# JSON carries "playoff_week" AND the task prompt has instructions for it (v5+).
+# "consolation" and "playoff_lookahead" are dropped when there is nothing to write.
+PLAYOFF_WEEK_SECTIONS: List[Tuple[str, str]] = [
+    SECTIONS[0],
+    ("playoff_games", "the Playoff Games section (this week's championship-bracket games ONLY)"),
+    ("consolation", "the Consolation Ladder section (short blurbs on the games between teams that are out of the title race)"),
+    ("awards", "the Awards section"),
+    ("playoff_lookahead", "the Look Ahead section (preview of the next playoff round)"),
+    ("recap", "the Final recap section"),
+]
+PLAYOFF_WEEK_PROMPT_MARKER = "## Playoff Games"
+
 # Awards that name a single player (annotated with lineup status for the Awards section).
 PLAYER_AWARD_KEYS = ("mvp", "mwp", "mup", "mdp")
 # Awards judged on lineup decisions (annotated with that team's lineup_review).
@@ -298,9 +313,18 @@ class NewsletterStage(PipelineStage):
     @staticmethod
     def _sections_for(condensed: Dict[str, Any], task_prompt: str) -> List[Tuple[str, str]]:
         """Section list for this edition: the playoff-preview layout on the final
-        regular-season week (when the data and the prompt support it), else SECTIONS."""
+        regular-season week, the playoff layout in playoff weeks (each only when the
+        data and the prompt support it), else SECTIONS."""
         if (condensed.get("playoff_race") or condensed.get("playoff_preview")) and PLAYOFF_PROMPT_MARKER in task_prompt:
             return PLAYOFF_PREVIEW_SECTIONS
+        playoff_week = condensed.get("playoff_week")
+        if playoff_week and PLAYOFF_WEEK_PROMPT_MARKER in task_prompt:
+            skip = set()
+            if not playoff_week.get("consolation_games"):
+                skip.add("consolation")
+            if not playoff_week.get("next_round"):
+                skip.add("playoff_lookahead")
+            return [s for s in PLAYOFF_WEEK_SECTIONS if s[0] not in skip]
         return SECTIONS
 
     def _upload(self, html: str, season: Any, week: Any) -> Dict[str, Any]:
@@ -393,6 +417,11 @@ class NewsletterStage(PipelineStage):
         def pick(*keys: str) -> Dict[str, Any]:
             return {k: condensed[k] for k in keys if k in condensed}
 
+        if condensed.get("playoff_week"):
+            payload = self._playoff_week_payload(key, condensed, pick)
+            if payload is not None:
+                return payload
+
         if key == "intro":
             # Overview: enough to name the week's real storylines (results, upsets,
             # records), but not the full matchup/player detail or standings analysis.
@@ -426,18 +455,7 @@ class NewsletterStage(PipelineStage):
             return payload
 
         if key == "awards":
-            # Awards plus the referenced players (flattened from the matchups) so the
-            # section can cite exact stat lines without the full matchup structure.
-            payload = pick("awards")
-            players = self._flatten_players(condensed.get("matchups", []))
-            if players:
-                payload["players"] = players
-            if payload.get("awards"):
-                awards = self._annotate_player_awards(payload["awards"], players)
-                payload["awards"] = self._annotate_lineup_awards(
-                    awards, condensed.get("matchups", []),
-                )
-            return payload
+            return self._section_payload_awards(condensed, pick)
 
         if key == "standings":
             # Season-anchored standings section: standings, position strength, the
@@ -485,6 +503,115 @@ class NewsletterStage(PipelineStage):
 
         # Unknown section: send nothing rather than the whole blob.
         return {}
+
+    def _playoff_week_payload(self, key: str, condensed: Dict[str, Any], pick) -> Optional[Dict[str, Any]]:
+        """Section payloads for a playoff week (quarterfinals onward).
+
+        Returns None for sections that keep their regular payload. Regular-season
+        framing (division leaders, standings, undefeated/winless lists, auction prices)
+        is left out so the model has nothing to hang a "playoff race" or draft joke on.
+        """
+        playoff_week = condensed["playoff_week"]
+        picture = {k: v for k, v in playoff_week.items() if k != "next_round"}
+        next_round = playoff_week.get("next_round")
+        if next_round:
+            # Names only here; the full profiles go to the Look Ahead section.
+            picture["next_round_pairings"] = {
+                "round": next_round.get("round"),
+                "week": next_round.get("week"),
+                "games": [f"#{g['higher_seed'].get('seed')} {g['higher_seed'].get('team')} vs "
+                          f"#{g['lower_seed'].get('seed')} {g['lower_seed'].get('team')}"
+                          for g in next_round.get("games", [])],
+            }
+        all_matchups = condensed.get("matchups", [])
+        title_games = self._bracket_matchups(condensed, "championship_games")
+
+        def detailed(matchups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            return [self._without_auction_prices(m) for m in self._matchups_with_swaps(matchups)]
+
+        if key == "intro":
+            payload = pick("league_name", "week", "season")
+            payload["playoff_week"] = picture
+            results = self._week_storylines(title_games, [])
+            if results:
+                payload["week_results"] = results
+            highlights = self._week_highlights(all_matchups, [])
+            if highlights:
+                highlights.pop("undefeated_teams", None)
+                highlights.pop("winless_teams", None)
+                payload["week_highlights"] = highlights
+            return payload
+
+        if key == "playoff_games":
+            payload = pick("week", "season")
+            payload["playoff_week"] = {k: v for k, v in picture.items() if k != "consolation_games"}
+            payload["matchups"] = detailed(title_games)
+            return payload
+
+        if key == "consolation":
+            payload = pick("week", "season")
+            payload["round"] = playoff_week.get("round")
+            payload["consolation_games"] = playoff_week.get("consolation_games", [])
+            payload["matchups"] = detailed(self._bracket_matchups(condensed, "consolation_games"))
+            return payload
+
+        if key == "playoff_lookahead":
+            payload = pick("week", "season")
+            payload["playoff_week"] = {
+                "round_just_played": playoff_week.get("round"),
+                "still_alive_for_title": playoff_week.get("still_alive_for_title"),
+                "next_round": next_round,
+            }
+            return payload
+
+        if key == "awards":
+            payload = self._section_payload_awards(condensed, pick)
+            payload["playoff_week"] = {
+                "round": playoff_week.get("round"),
+                "teams_in_championship_games": [g[side]["team"] for g in playoff_week.get("championship_games", [])
+                                                for side in ("winner", "loser")],
+                "note": "Awards cover every game this week, consolation games included.",
+            }
+            return payload
+
+        if key == "recap":
+            payload = pick("awards", "week", "season")
+            payload["playoff_week"] = picture
+            results = self._minimal_week_results(all_matchups)
+            if results:
+                payload["week_results"] = results
+                summary = self._week_score_summary(results)
+                if summary:
+                    payload["week_score_summary"] = summary
+            return payload
+
+        return None
+
+    @staticmethod
+    def _bracket_matchups(condensed: Dict[str, Any], games_key: str) -> List[Dict[str, Any]]:
+        """The current-week matchups listed under ``playoff_week[games_key]``."""
+        games = (condensed.get("playoff_week") or {}).get(games_key, [])
+        pairs = {frozenset((g["winner"]["team"], g["loser"]["team"])) for g in games}
+
+        def name(team: Any) -> Any:
+            return team.get("name") if isinstance(team, dict) else team
+
+        return [m for m in condensed.get("matchups", [])
+                if frozenset((name(m.get("home_team")), name(m.get("away_team")))) in pairs]
+
+    def _section_payload_awards(self, condensed: Dict[str, Any], pick) -> Dict[str, Any]:
+        """Awards plus the referenced players (flattened from the matchups) so the
+        section can cite exact stat lines without the full matchup structure."""
+        payload = pick("awards")
+        players = self._flatten_players(condensed.get("matchups", []))
+        if players:
+            payload["players"] = players
+        if payload.get("awards"):
+            awards = self._annotate_player_awards(payload["awards"], players)
+            payload["awards"] = self._annotate_lineup_awards(
+                awards, condensed.get("matchups", []),
+            )
+        return payload
 
     @staticmethod
     def _playoff_relevant_matchups(condensed: Dict[str, Any]) -> List[Dict[str, Any]]:

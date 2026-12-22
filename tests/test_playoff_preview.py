@@ -292,3 +292,93 @@ def test_condensed_json_carries_race_and_preview(stage):
     condensed = stage._create_condensed_data(enhanced)
     assert condensed['playoff_race'] == {'teams': []}
     assert condensed['playoff_preview']['quarterfinal_week'] == 3
+
+
+# --- Playoff weeks: the newsletter's bracket picture ---------------------------------
+
+def _condensed_matchup(home, away, home_score, away_score, bonus=None):
+    home_team = {'name': NAMES[home], 'points_scored': home_score}
+    if bonus:
+        home_team['home_field_bonus'] = bonus
+    return {'home_team': home_team, 'away_team': {'name': NAMES[away], 'points_scored': away_score}}
+
+
+class TestPlayoffWeekData:
+    QF = [(3, 6, 143.0, 142.2), (4, 5, 100.0, 128.0), (7, 8, 134.0, 124.0)]
+
+    def _playoff_week(self, stage, weeks, matchups):
+        context = stage._create_playoff_context(weeks[-1], SETTINGS, weeks)
+        standings = [{'name': n, 'wins': 12 - s, 'losses': s + 2, 'points_for': 1500, 'points_against': 1400}
+                     for s, n in NAMES.items()]
+        return AggregateStage._build_playoff_week(context, standings, {}, {}, matchups)
+
+    def test_none_outside_the_playoffs(self, stage):
+        weeks = [_week(14, [(3, 6, 100, 90)])]
+        assert self._playoff_week(stage, weeks, []) is None
+
+    def test_quarterfinal_week(self, stage):
+        weeks = [_week(14, [(1, 2, 100, 90)]), _week(15, self.QF)]
+        matchups = [_condensed_matchup(3, 6, 143.0, 142.2, bonus=3.0), _condensed_matchup(4, 5, 100.0, 128.0, bonus=3.0)]
+        pw = self._playoff_week(stage, weeks, matchups)
+        assert pw['round'] == 'quarterfinals' and pw['week'] == 15
+        by_winner = {g['winner']['team']: g for g in pw['championship_games']}
+        assert set(by_winner) == {NAMES[3], NAMES[5]}
+        # 0.8-point win with a 3-point bonus: the bonus decided it. A 28-point loss by the home team: no.
+        assert by_winner[NAMES[3]]['decided_by_home_field_bonus'] is True
+        assert by_winner[NAMES[5]]['decided_by_home_field_bonus'] is False
+        assert f"against #2 {NAMES[2]}" in by_winner[NAMES[3]]['consequence']
+        assert f"against #1 {NAMES[1]}" in by_winner[NAMES[5]]['consequence']
+        assert sorted(t['seed'] for t in pw['eliminated_this_week']) == [4, 6]
+        assert [t['seed'] for t in pw['still_alive_for_title']] == [1, 2, 3, 5]
+        assert [t['seed'] for t in pw['first_round_byes_did_not_play']] == [1, 2]
+        assert [(g['winner']['seed'], g['stakes']) for g in pw['consolation_games']] == [
+            (7, 'winner stays in line for 7th place')]
+        nxt = pw['next_round']
+        assert nxt['round'] == 'semifinals' and nxt['week'] == 16
+        pairs = sorted((g['higher_seed']['seed'], g['lower_seed']['seed']) for g in nxt['games'])
+        assert pairs == [(1, 5), (2, 3)]
+        assert all(g['higher_seed'].get('had_first_round_bye') for g in nxt['games'])
+
+    def test_semifinal_and_championship_weeks(self, stage):
+        sf = [(2, 3, 110.0, 120.0), (1, 5, 130.0, 90.0), (4, 6, 100.0, 95.0)]
+        weeks = [_week(14, [(1, 2, 100, 90)]), _week(15, self.QF), _week(16, sf)]
+        pw = self._playoff_week(stage, weeks, [])
+        assert pw['round'] == 'semifinals'
+        assert sorted(t['seed'] for t in pw['still_alive_for_title']) == [1, 3]
+        assert sorted(t['seed'] for t in pw['eliminated_this_week']) == [2, 5]
+        assert sorted(t['seed'] for t in pw['eliminated_in_earlier_rounds']) == [4, 6]
+        assert 'first_round_byes_did_not_play' not in pw
+        assert any('championship game (week 17)' in g['consequence'] for g in pw['championship_games'])
+        assert [(g['higher_seed']['seed'], g['lower_seed']['seed']) for g in pw['next_round']['games']] == [(1, 3)]
+        # The 5th-place game between the quarterfinal losers is a consolation game.
+        assert [g['playing_for_place'] for g in pw['consolation_games']] == [5]
+
+        weeks.append(_week(17, [(1, 3, 101.0, 140.0), (2, 5, 99.0, 98.0)]))
+        final = self._playoff_week(stage, weeks, [])
+        assert final['round'] == 'championship'
+        assert final['champion'] == {'seed': 3, 'team': NAMES[3]}
+        assert final['runner_up'] == {'seed': 1, 'team': NAMES[1]}
+        assert final['still_alive_for_title'] == [] and 'next_round' not in final
+        assert [g['stakes'] for g in final['consolation_games']] == ['decides 3rd place']
+
+
+def test_condensed_json_carries_playoff_week_and_home_bonus(stage):
+    week = _week(15, TestPlayoffWeekData.QF)
+    week['matchups'][0]['players'] = [
+        {'name': 'A', 'team': NAMES[3], 'roster_slot': 'QB', 'actual_score': 140.0},
+        {'name': 'B', 'team': NAMES[3], 'roster_slot': 'BE', 'actual_score': 30.0},
+        {'name': 'C', 'team': NAMES[6], 'roster_slot': 'QB', 'actual_score': 142.2},
+    ]
+    weeks = [_week(14, [(1, 2, 100, 90)]), week]
+    enhanced = {
+        'current_week': week,
+        'season_context': {'playoff_context': stage._create_playoff_context(week, SETTINGS, weeks),
+                           'team_standings': {}},
+        'metadata': {'season': 2026},
+    }
+    condensed = stage._create_condensed_data(enhanced)
+    assert condensed['matchups'][0]['home_team']['home_field_bonus'] == 3.0
+    assert 'home_field_bonus' not in condensed['matchups'][0]['away_team']
+    game = next(g for g in condensed['playoff_week']['championship_games'] if g['winner']['seed'] == 3)
+    assert game['decided_by_home_field_bonus'] is True
+    assert 'playoff_race' not in condensed and 'playoff_preview' not in condensed

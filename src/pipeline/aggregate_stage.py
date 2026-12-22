@@ -1190,6 +1190,231 @@ class AggregateStage(PipelineStage):
         }
 
     @staticmethod
+    def _playoff_team_profile(team: Dict[str, Any], standings_by_name: Dict[str, Dict[str, Any]],
+                              team_week_by_week: Dict[str, List[Dict[str, Any]]],
+                              leaders: Dict[str, Any], rsw: int) -> Dict[str, Any]:
+        """Regular-season profile of a playoff team (record, scoring, recent form, top
+        scorer), plus its playoff results so far once the playoffs have started."""
+        name = team.get('name')
+        st = standings_by_name.get(name, {})
+        all_games = team_week_by_week.get(name, [])
+        games = [g for g in all_games if (g.get('week') or 0) <= rsw]
+        scores = [g.get('team_score') for g in games if g.get('team_score') is not None]
+        last_three = games[-3:]
+
+        def brief(g: Dict[str, Any]) -> Dict[str, Any]:
+            return {'week': g.get('week'), 'opponent': g.get('opponent_name'), 'result': g.get('result'),
+                    'team_score': g.get('team_score'), 'opponent_score': g.get('opponent_score')}
+
+        out = {
+            'seed': team.get('seed'),
+            'team': name,
+            'record': f"{st.get('wins', team.get('wins'))}-{st.get('losses', team.get('losses'))}",
+            'points_for': round(float(st['points_for']), 1) if st.get('points_for') is not None else None,
+            'points_against': round(float(st['points_against']), 1) if st.get('points_against') is not None else None,
+            'points_per_game': round(sum(scores) / len(scores), 1) if scores else None,
+            'season_high': max(scores) if scores else None,
+            'season_low': min(scores) if scores else None,
+            'last_three_weeks': [brief(g) for g in last_three],
+            'last_three_record': (f"{sum(g.get('result') == 'W' for g in last_three)}-"
+                                  f"{sum(g.get('result') == 'L' for g in last_three)}"),
+        }
+        if name in leaders:
+            out['top_scorer'] = {'player': leaders[name].get('player_name'), 'season_points': leaders[name].get('points')}
+        playoff_games = [brief(g) for g in all_games if (g.get('week') or 0) > rsw]
+        if playoff_games:
+            out['playoff_results'] = playoff_games
+        return out
+
+    @staticmethod
+    def _season_series(a: str, b: str, team_week_by_week: Dict[str, List[Dict[str, Any]]],
+                       rsw: int) -> List[Dict[str, Any]]:
+        """This season's regular-season meetings between teams ``a`` and ``b``."""
+        return [
+            {'week': g.get('week'), 'winner': a if g.get('result') == 'W' else (b if g.get('result') == 'L' else None),
+             'score': f"{a} {g.get('team_score')} - {b} {g.get('opponent_score')}"}
+            for g in team_week_by_week.get(a, []) if g.get('opponent_name') == b and (g.get('week') or 0) <= rsw
+        ]
+
+    @staticmethod
+    def _ordinal(n: int) -> str:
+        suffix = 'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')
+        return f"{n}{suffix}"
+
+    @staticmethod
+    def _build_playoff_week(playoff_context: Dict[str, Any],
+                            team_standings: List[Dict[str, Any]],
+                            team_week_by_week: Dict[str, List[Dict[str, Any]]],
+                            standings_insights: Dict[str, Any],
+                            matchups: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """
+        Pre-computed playoff picture for a playoff week's newsletter: the round, each
+        championship-bracket result with its consequence, who is eliminated and who is
+        still alive, the consolation games, and the next round's pairings with team
+        profiles. ``matchups`` are the condensed current-week matchups (for the
+        home-field bonus). Returns None outside the playoffs.
+        """
+        if not playoff_context.get('is_playoff_week'):
+            return None
+        bracket = playoff_context.get('bracket_structure') or {}
+        rounds = bracket.get('rounds') or {}
+        playoff_teams = bracket.get('playoff_teams') or []
+        if not playoff_teams:
+            return None
+
+        rsw = playoff_context.get('regular_season_weeks', 14)
+        number = playoff_context.get('playoff_week_number', 0)
+        week = rsw + number
+        round_name = {1: 'quarterfinals', 2: 'semifinals', 3: 'championship'}.get(number, 'playoffs')
+        standings_by_name = {t.get('name'): t for t in team_standings}
+        leaders = (standings_insights.get('season_top_scorers') or {}).get('team_leaders') or {}
+
+        bonuses = {}
+        for m in matchups:
+            home = m.get('home_team') or {}
+            away = m.get('away_team') or {}
+            if home.get('home_field_bonus'):
+                bonuses[frozenset((home.get('name'), away.get('name')))] = (home.get('name'), home['home_field_bonus'])
+
+        def ref(team: Dict[str, Any]) -> Dict[str, Any]:
+            return {'seed': team.get('seed'), 'team': team.get('name')}
+
+        def label(team: Dict[str, Any]) -> str:
+            return f"#{team.get('seed')} {team.get('name')}"
+
+        def game(info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            home, away = info.get('home_team') or {}, info.get('away_team') or {}
+            hs, as_ = info.get('home_score') or 0, info.get('away_score') or 0
+            if hs == as_:
+                return None  # unplayed or tied: no result to report
+            (winner, ws), (loser, ls) = ((home, hs), (away, as_)) if hs > as_ else ((away, as_), (home, hs))
+            out = {
+                'winner': {**ref(winner), 'score': ws},
+                'loser': {**ref(loser), 'score': ls},
+                'margin': round(ws - ls, 2),
+            }
+            bonus = bonuses.get(frozenset((home.get('name'), away.get('name'))))
+            if bonus:
+                out['home_field_bonus'] = {'team': bonus[0], 'points': bonus[1]}
+                out['decided_by_home_field_bonus'] = bonus[0] == winner.get('name') and (ws - ls) < bonus[1]
+            return out
+
+        def find_slot(slots: List[Dict[str, Any]], team_id: Any) -> Optional[Dict[str, Any]]:
+            for slot in slots:
+                if team_id is not None and team_id in ((slot.get('team1') or {}).get('id'), (slot.get('team2') or {}).get('id')):
+                    return slot
+            return None
+
+        def opponent_in(slot: Optional[Dict[str, Any]], team_id: Any) -> Optional[Dict[str, Any]]:
+            if not slot:
+                return None
+            t1, t2 = slot.get('team1') or {}, slot.get('team2') or {}
+            other = t2 if t1.get('id') == team_id else t1
+            return other if other.get('id') is not None else None
+
+        championship_games, alive, eliminated_now = [], [], []
+        for info in playoff_context.get('championship_bracket') or []:
+            g = game(info)
+            if not g:
+                continue
+            home, away = info['home_team'], info['away_team']
+            winner, loser = (home, away) if g['winner']['team'] == home.get('name') else (away, home)
+            g['round'] = round_name
+            if number == 1:
+                nxt = opponent_in(find_slot(rounds.get('semifinals') or [], winner.get('id')), winner.get('id'))
+                g['consequence'] = (
+                    f"{label(winner)} advances to the semifinals (week {week + 1})"
+                    + (f" against {label(nxt)}, who had a first-round bye" if nxt else "")
+                    + f". {label(loser)} is eliminated from the title race and drops to the consolation bracket."
+                )
+            elif number == 2:
+                nxt = opponent_in(find_slot(rounds.get('finals') or [], winner.get('id')), winner.get('id'))
+                g['consequence'] = (
+                    f"{label(winner)} advances to the championship game (week {week + 1})"
+                    + (f" against {label(nxt)}" if nxt else "")
+                    + f". {label(loser)} is eliminated from the title race and will play for third place."
+                )
+            elif number == 3:
+                g['consequence'] = (f"{label(winner)} wins the league championship. "
+                                    f"{label(loser)} finishes as the runner-up.")
+            else:
+                g['consequence'] = f"{label(winner)} advances. {label(loser)} is eliminated from the title race."
+            championship_games.append(g)
+            alive.append(ref(winner))
+            eliminated_now.append(ref(loser))
+
+        byes = []
+        if number == 1:
+            byes = [ref(t) for t in (bracket.get('bye_teams') or []) if t]
+            alive.extend(byes)
+        alive.sort(key=lambda t: t.get('seed') or 99)
+        settled = {t['team'] for t in alive} | {t['team'] for t in eliminated_now}
+
+        consolation_games = []
+        for info in playoff_context.get('consolation_bracket') or []:
+            g = game(info)
+            if not g:
+                continue
+            place = info.get('fighting_for_place')
+            if isinstance(place, int):
+                g['playing_for_place'] = place
+                g['stakes'] = (f"decides {AggregateStage._ordinal(place)} place" if number >= 3
+                               else f"winner stays in line for {AggregateStage._ordinal(place)} place")
+            g['title_contender'] = False
+            consolation_games.append(g)
+
+        result: Dict[str, Any] = {
+            'round': round_name,
+            'playoff_week_number': number,
+            'week': week,
+            'seeds': [{'seed': t.get('seed'), 'team': t.get('name'),
+                       'regular_season_record': f"{t.get('wins')}-{t.get('losses')}"} for t in playoff_teams],
+            'championship_games': championship_games,
+            'eliminated_this_week': eliminated_now,
+            'eliminated_in_earlier_rounds': [ref(t) for t in playoff_teams
+                                             if number > 1 and t.get('name') not in settled],
+            'still_alive_for_title': alive,
+            'consolation_games': consolation_games,
+        }
+        if byes:
+            result['first_round_byes_did_not_play'] = byes
+
+        if number == 3 and championship_games:
+            final = championship_games[0]
+            result['champion'] = {k: final['winner'][k] for k in ('seed', 'team')}
+            result['runner_up'] = {k: final['loser'][k] for k in ('seed', 'team')}
+            result['still_alive_for_title'] = []
+
+        # Next round's pairings, once every slot is known.
+        next_key, next_name = {1: ('semifinals', 'semifinals'), 2: ('finals', 'championship')}.get(number, (None, None))
+        slots = rounds.get(next_key) or [] if next_key else []
+        if slots and all((s.get('team1') or {}).get('id') is not None and (s.get('team2') or {}).get('id') is not None
+                         for s in slots):
+            bye_names = {t['team'] for t in byes}
+            games = []
+            for slot in slots:
+                t1, t2 = sorted((slot['team1'], slot['team2']), key=lambda t: t.get('seed') or 99)
+                profiles = []
+                for t in (t1, t2):
+                    prof = AggregateStage._playoff_team_profile(t, standings_by_name, team_week_by_week, leaders, rsw)
+                    if t.get('name') in bye_names:
+                        prof['had_first_round_bye'] = True
+                    profiles.append(prof)
+                meetings = AggregateStage._season_series(t1.get('name'), t2.get('name'), team_week_by_week, rsw)
+                wins1 = sum(m['winner'] == t1.get('name') for m in meetings)
+                wins2 = sum(m['winner'] == t2.get('name') for m in meetings)
+                games.append({
+                    'higher_seed': profiles[0],
+                    'lower_seed': profiles[1],
+                    'home_field_bonus_goes_to': t1.get('name') if bonuses else None,
+                    'season_series': meetings,
+                    'season_series_summary': (f"{t1.get('name')} {wins1}-{wins2}" if meetings
+                                              else "did not play each other in the regular season"),
+                })
+            result['next_round'] = {'round': next_name, 'week': week + 1, 'games': games}
+        return result
+
+    @staticmethod
     def _build_playoff_preview(playoff_context: Dict[str, Any],
                                team_standings: List[Dict[str, Any]],
                                team_week_by_week: Dict[str, List[Dict[str, Any]]],
@@ -1213,38 +1438,10 @@ class AggregateStage(PipelineStage):
         rsw = playoff_context.get('regular_season_weeks', 14)
 
         def profile(team: Dict[str, Any]) -> Dict[str, Any]:
-            name = team.get('name')
-            st = standings_by_name.get(name, {})
-            games = [g for g in team_week_by_week.get(name, []) if (g.get('week') or 0) <= rsw]
-            scores = [g.get('team_score') for g in games if g.get('team_score') is not None]
-            last_three = games[-3:]
-            out = {
-                'seed': team.get('seed'),
-                'team': name,
-                'record': f"{st.get('wins', team.get('wins'))}-{st.get('losses', team.get('losses'))}",
-                'points_for': round(float(st['points_for']), 1) if st.get('points_for') is not None else None,
-                'points_against': round(float(st['points_against']), 1) if st.get('points_against') is not None else None,
-                'points_per_game': round(sum(scores) / len(scores), 1) if scores else None,
-                'season_high': max(scores) if scores else None,
-                'season_low': min(scores) if scores else None,
-                'last_three_weeks': [
-                    {'week': g.get('week'), 'opponent': g.get('opponent_name'), 'result': g.get('result'),
-                     'team_score': g.get('team_score'), 'opponent_score': g.get('opponent_score')}
-                    for g in last_three
-                ],
-                'last_three_record': (f"{sum(g.get('result') == 'W' for g in last_three)}-"
-                                      f"{sum(g.get('result') == 'L' for g in last_three)}"),
-            }
-            if name in leaders:
-                out['top_scorer'] = {'player': leaders[name].get('player_name'), 'season_points': leaders[name].get('points')}
-            return out
+            return AggregateStage._playoff_team_profile(team, standings_by_name, team_week_by_week, leaders, rsw)
 
         def series(a: str, b: str) -> List[Dict[str, Any]]:
-            return [
-                {'week': g.get('week'), 'winner': a if g.get('result') == 'W' else (b if g.get('result') == 'L' else None),
-                 'score': f"{a} {g.get('team_score')} - {b} {g.get('opponent_score')}"}
-                for g in team_week_by_week.get(a, []) if g.get('opponent_name') == b and (g.get('week') or 0) <= rsw
-            ]
+            return AggregateStage._season_series(a, b, team_week_by_week, rsw)
 
         # SF slot i: bye team (team1) waits for the winner of QF i (see _build_bracket_structure).
         quarterfinals = []
@@ -1577,6 +1774,15 @@ class AggregateStage(PipelineStage):
                     if review:
                         team_data["lineup_review"] = review
 
+                # Playoff home-field bonus: the home score exceeds its starters' total.
+                starter_points = [p["actual_score"] for p in home_team_data["players"]
+                                  if p.get("roster_slot") not in BENCH_SLOTS
+                                  and isinstance(p.get("actual_score"), (int, float))]
+                if starter_points and isinstance(home_team_data["points_scored"], (int, float)):
+                    bonus = round(home_team_data["points_scored"] - sum(starter_points), 2)
+                    if 0 < bonus <= 10:
+                        home_team_data["home_field_bonus"] = bonus
+
                 # Determine winning teams for each category
                 home_score = matchup.get("home_score", 0)
                 away_score = matchup.get("away_score", 0)
@@ -1680,6 +1886,18 @@ class AggregateStage(PipelineStage):
             )
             if playoff_preview:
                 condensed_data["playoff_preview"] = playoff_preview
+
+            # Playoff weeks: round, bracket results, eliminations and next-round pairings
+            # (newsletter playoff edition).
+            playoff_week = self._build_playoff_week(
+                season_context.get("playoff_context") or {},
+                list(standings_raw.values()) if isinstance(standings_raw, dict) else list(standings_raw),
+                season_context.get("team_week_by_week", {}),
+                season_context.get("standings_insights", {}),
+                matchups,
+            )
+            if playoff_week:
+                condensed_data["playoff_week"] = playoff_week
 
             return condensed_data
 
