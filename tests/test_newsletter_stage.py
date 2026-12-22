@@ -116,9 +116,12 @@ class TestNewsletterStage:
 
     # --- prompt versioning ------------------------------------------------
 
-    def test_v4_is_default_and_prompts_load(self):
-        assert NewsletterConfig().prompt_version == "v4"
-        system_prompt, task_prompt, prompt_hash = self.stage._load_prompts("v4")
+    def test_v5_is_default_and_prompts_load(self):
+        assert NewsletterConfig().prompt_version == "v5"
+        system_prompt, task_prompt, prompt_hash = self.stage._load_prompts("v5")
+        # v5 adds the playoff-week sections.
+        for heading in ("## Playoff Games", "## Consolation Ladder", "## Look Ahead"):
+            assert heading in task_prompt
         assert system_prompt.strip()
         assert task_prompt.strip()
         # Five sections (since v2); the standings section is its own.
@@ -681,3 +684,101 @@ class TestPlayoffNewsletterSections:
         assert order == sorted(order)
         assert "STANDINGS" not in gen["html"] and "MATCHUPS" not in gen["html"]
         assert gen["sections"] == ["intro", "playoff_race", "playoff_preview", "awards", "recap"]
+
+
+# --- Playoff weeks: Playoff Games + Consolation Ladder + Look Ahead -------------------
+
+def _playoff_week_condensed(next_round=True, consolation=True):
+    """Condensed JSON for a quarterfinal week: one title game, one consolation game."""
+    def team(name, score, **extra):
+        return {"name": name, "points_scored": score, "projected_score": 100.0, "optimal_score": score + 5,
+                "players": [{"name": f"{name} QB", "position": "QB", "roster_slot": "QB",
+                             "actual_score": 20.0, "auction_price": 40, "injury_status": "HEALTHY"}], **extra}
+
+    title = {"home_team": team("Bad JuJu", 143.0, home_field_bonus=3.0), "away_team": team("Team Team", 142.2),
+             "winning_team": "Bad JuJu", "projected_winning_team": "Bad JuJu", "optimal_winning_team": "Team Team"}
+    other = {"home_team": team("Moore's Law", 80.0), "away_team": team("Weak(ly) Showing", 70.0),
+             "winning_team": "Moore's Law", "projected_winning_team": "Moore's Law",
+             "optimal_winning_team": "Moore's Law"}
+    playoff_week = {
+        "round": "quarterfinals", "playoff_week_number": 1, "week": 15,
+        "seeds": [{"seed": 3, "team": "Bad JuJu", "regular_season_record": "9-5"}],
+        "championship_games": [{
+            "winner": {"seed": 3, "team": "Bad JuJu", "score": 143.0},
+            "loser": {"seed": 6, "team": "Team Team", "score": 142.2}, "margin": 0.8,
+            "decided_by_home_field_bonus": True, "consequence": "#3 Bad JuJu advances.",
+        }],
+        "eliminated_this_week": [{"seed": 6, "team": "Team Team"}],
+        "still_alive_for_title": [{"seed": 3, "team": "Bad JuJu"}],
+        "consolation_games": [{
+            "winner": {"seed": 7, "team": "Moore's Law", "score": 80.0},
+            "loser": {"seed": 8, "team": "Weak(ly) Showing", "score": 70.0},
+            "stakes": "winner stays in line for 7th place",
+        }] if consolation else [],
+    }
+    if next_round:
+        playoff_week["next_round"] = {"round": "semifinals", "week": 16, "games": [{
+            "higher_seed": {"seed": 2, "team": "Auckland", "points_per_game": 116.2},
+            "lower_seed": {"seed": 3, "team": "Bad JuJu", "points_per_game": 130.0},
+            "season_series": [], "season_series_summary": "did not play each other in the regular season",
+        }]}
+    return _condensed(week=15, matchups=[title, other], playoff_week=playoff_week)
+
+
+class TestPlayoffWeekNewsletter:
+    def setup_method(self):
+        self.stage = NewsletterStage(league_id=380491)
+
+    def _keys(self, condensed, version="v5"):
+        _, task, _ = self.stage._load_prompts(version)
+        return [k for k, _ in self.stage._sections_for(condensed, task)]
+
+    def test_section_list_for_playoff_week(self):
+        assert self._keys(_playoff_week_condensed()) == [
+            "intro", "playoff_games", "consolation", "awards", "playoff_lookahead", "recap"]
+        # Older prompts have no playoff-week instructions: regular sections.
+        assert self._keys(_playoff_week_condensed(), "v4") == [k for k, _ in SECTIONS]
+        # Regular and preview weeks are unchanged under v5.
+        assert self._keys(_condensed()) == [k for k, _ in SECTIONS]
+        assert self._keys(_playoff_condensed()) == ["intro", "playoff_race", "playoff_preview", "awards", "recap"]
+
+    def test_empty_sections_are_dropped(self):
+        # Championship week: no next round; a week with no consolation games.
+        assert self._keys(_playoff_week_condensed(next_round=False, consolation=False)) == [
+            "intro", "playoff_games", "awards", "recap"]
+
+    def test_title_and_consolation_games_are_split(self):
+        condensed = _playoff_week_condensed()
+        games = self.stage._section_payload("playoff_games", condensed)
+        assert [m["winning_team"] for m in games["matchups"]] == ["Bad JuJu"]
+        assert "consolation_games" not in games["playoff_week"] and "next_round" not in games["playoff_week"]
+        consolation = self.stage._section_payload("consolation", condensed)
+        assert [m["winning_team"] for m in consolation["matchups"]] == ["Moore's Law"]
+        assert "playoff_week" not in consolation
+        for payload in (games, consolation):
+            for side in ("home_team", "away_team"):
+                assert all("auction_price" not in p for p in payload["matchups"][0][side]["players"])
+
+    def test_no_regular_season_framing_in_playoff_week(self):
+        condensed = _playoff_week_condensed()
+        for key, _ in self.stage._sections_for(condensed, self.stage._load_prompts("v5")[1]):
+            payload = self.stage._section_payload(key, condensed)
+            for banned in ("team_standings", "standings_framing", "standings_insights", "position_strength"):
+                assert banned not in payload, (key, banned)
+        intro = self.stage._section_payload("intro", condensed)
+        # Overview storylines are the title games; the league-wide low is still reported.
+        assert [r["winning_team"] for r in intro["week_results"]] == ["Bad JuJu"]
+        assert intro["week_highlights"]["low_score"]["team"] == "Weak(ly) Showing"
+        assert "undefeated_teams" not in intro["week_highlights"]
+        assert intro["playoff_week"]["next_round_pairings"]["games"] == ["#2 Auckland vs #3 Bad JuJu"]
+
+    def test_lookahead_and_recap_payloads(self):
+        condensed = _playoff_week_condensed()
+        ahead = self.stage._section_payload("playoff_lookahead", condensed)
+        assert set(ahead) == {"week", "season", "playoff_week"}
+        assert ahead["playoff_week"]["next_round"]["round"] == "semifinals"
+        recap = self.stage._section_payload("recap", condensed)
+        assert len(recap["week_results"]) == 2
+        assert recap["playoff_week"]["eliminated_this_week"] == [{"seed": 6, "team": "Team Team"}]
+        awards = self.stage._section_payload("awards", condensed)
+        assert awards["playoff_week"]["teams_in_championship_games"] == ["Bad JuJu", "Team Team"]
